@@ -15,6 +15,7 @@ arbitrary = { version = "1", features = ["derive"] }
 
 [dependencies.quick_cache]
 path = ".."
+features = ["stats"]
 
 # Prevent this from interfering with workspaces
 [workspace]

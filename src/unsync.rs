@@ -403,6 +403,11 @@ impl<Key: Eq + Hash, Val, We: Weighter<Key, Val>, B: BuildHasher, L: Lifecycle<K
 
     #[cfg(any(fuzzing, test))]
     pub fn validate(&self, accept_overweight: bool) {
+        assert_eq!(
+            self.shard.placeholder_count(),
+            0,
+            "leaked unsync placeholder"
+        );
         self.shard.validate(accept_overweight);
     }
 
