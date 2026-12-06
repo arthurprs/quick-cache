@@ -348,6 +348,11 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
         self.weight_capacity
     }
 
+    #[cfg(any(fuzzing, test))]
+    pub fn weight_target_hot(&self) -> u64 {
+        self.weight_target_hot
+    }
+
     #[cfg(feature = "stats")]
     pub fn hits(&self) -> u64 {
         self.hits.load(atomic::Ordering::Relaxed)

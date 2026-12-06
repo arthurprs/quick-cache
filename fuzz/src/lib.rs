@@ -653,10 +653,11 @@ pub fn run_unsync<P: PinModel>(input: UnsyncInput<P::Input>) {
         match op {
             UnsyncOp::Insert { k, spec } => {
                 let k = key_domain.map(k);
+                let was_present = model.entries.contains_key(&k);
                 let val = model.make_value(spec);
                 let mut lcs = Vec::new();
                 cache.insert_with_lifecycle(k, val.clone(), &mut lcs);
-                verify_unsync_insert(
+                let (admitted, expected_val) = verify_unsync_insert(
                     &cache,
                     &lifecycle,
                     &mut model,
@@ -666,6 +667,26 @@ pub fn run_unsync<P: PinModel>(input: UnsyncInput<P::Input>) {
                     false,
                     &mut overweight_allowed,
                 );
+                if !was_present && !admitted {
+                    let cold_rejected = lcs.iter().any(|ev| {
+                        matches!(
+                            ev,
+                            LifecycleEvent::Evict {
+                                is_hot: false,
+                                val,
+                                ..
+                            } if val.seq == expected_val.seq
+                        )
+                    });
+                    if cold_rejected {
+                        assert!(
+                            expected_val.current as u64 > cache.weight_target_hot(),
+                            "fitting new item {k} (weight {} <= target {}) was cold-rejected",
+                            expected_val.current,
+                            cache.weight_target_hot()
+                        );
+                    }
+                }
             }
             UnsyncOp::Replace { k, spec, soft } => {
                 let k = key_domain.map(k);
