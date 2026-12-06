@@ -180,10 +180,18 @@ impl<
     }
 
     #[cfg(fuzzing)]
-    pub fn validate(&self) {
+    pub fn validate(&self, accept_overweight: bool) {
         for s in &*self.shards {
-            s.read().validate(false)
+            s.read().validate(accept_overweight)
         }
+    }
+
+    #[cfg(fuzzing)]
+    pub fn placeholder_count(&self) -> usize {
+        self.shards
+            .iter()
+            .map(|s| s.read().placeholder_count())
+            .sum()
     }
 
     /// Returns whether the cache is empty

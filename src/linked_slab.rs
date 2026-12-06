@@ -46,25 +46,43 @@ impl<T> LinkedSlab<T> {
     }
 
     #[cfg(any(fuzzing, test))]
-    pub fn iter_entries(&self) -> impl Iterator<Item = &T> + '_ {
-        self.entries.iter().filter_map(|e| e.item.as_ref())
-    }
-
-    #[cfg(any(fuzzing, test))]
     pub fn validate(&self) {
-        let mut freelist = std::collections::HashSet::new();
+        let mut in_freelist = vec![false; self.entries.len()];
         let mut next_free = self.next_free;
         while next_free.get() as usize - 1 != self.entries.len() {
-            freelist.insert(next_free.get() as usize);
-            let e = &self.entries[next_free.get() as usize - 1];
+            let idx = next_free.get() as usize;
+            assert!(
+                idx <= self.entries.len(),
+                "freelist token {idx} out of bounds (len={})",
+                self.entries.len()
+            );
+            assert!(!in_freelist[idx - 1], "cycle in freelist at {idx}");
+            in_freelist[idx - 1] = true;
+            let e = &self.entries[idx - 1];
             assert!(e.item.is_none(), "{next_free} is in freelist but has item");
             next_free = e.next;
         }
         for (i, e) in self.entries.iter().enumerate() {
+            let slot = i + 1;
             if e.item.is_some() {
-                assert!(!freelist.contains(&(i + 1)));
-                assert!(!freelist.contains(&(e.prev.get() as usize)));
-                assert!(!freelist.contains(&(e.next.get() as usize)));
+                let prev = e.prev.get() as usize;
+                let next = e.next.get() as usize;
+                assert!(prev <= self.entries.len(), "prev {prev} out of bounds");
+                assert!(next <= self.entries.len(), "next {next} out of bounds");
+                assert!(!in_freelist[prev - 1]);
+                assert!(!in_freelist[next - 1]);
+                assert_eq!(
+                    self.entries[prev - 1].next.get() as usize,
+                    slot,
+                    "broken prev->next link at {slot}"
+                );
+                assert_eq!(
+                    self.entries[next - 1].prev.get() as usize,
+                    slot,
+                    "broken next->prev link at {slot}"
+                );
+            } else {
+                assert!(in_freelist[i], "leaked free slot {slot}");
             }
         }
     }

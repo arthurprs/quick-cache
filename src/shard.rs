@@ -348,6 +348,11 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
         self.weight_capacity
     }
 
+    #[cfg(any(fuzzing, test))]
+    pub fn weight_target_hot(&self) -> u64 {
+        self.weight_target_hot
+    }
+
     #[cfg(feature = "stats")]
     pub fn hits(&self) -> u64 {
         self.hits.load(atomic::Ordering::Relaxed)
@@ -457,66 +462,135 @@ impl<
     }
 
     #[cfg(any(fuzzing, test))]
+    pub fn placeholder_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| matches!(e, Entry::Placeholder(_)))
+            .count()
+    }
+
+    #[cfg(any(fuzzing, test))]
     pub fn validate(&self, accept_overweight: bool) {
         self.entries.validate();
-        let mut num_hot = 0;
-        let mut num_cold = 0;
-        let mut num_non_resident = 0;
-        let mut weight_hot = 0;
-        let mut weight_hot_pinned = 0;
-        let mut weight_cold = 0;
-        let mut weight_cold_pinned = 0;
-        for e in self.entries.iter_entries() {
+        assert!(
+            self.weight_target_hot >= self.weight_capacity.min(1)
+                && self.weight_target_hot <= self.weight_capacity,
+            "weight_target_hot {} out of bounds for weight_capacity {}",
+            self.weight_target_hot,
+            self.weight_capacity
+        );
+        assert!(
+            self.ghosts_until_sample >= 1,
+            "ghosts_until_sample must be >= 1"
+        );
+        if self.weight_capacity == 0 || self.ghost_allocation == 0.0 {
+            assert_eq!(self.capacity_non_resident, 0);
+        }
+
+        let walk_ring = |head: Option<Token>, name: &str| {
+            let mut visited = std::collections::HashSet::new();
+            if let Some(start) = head {
+                let mut token = start;
+                loop {
+                    assert!(
+                        visited.insert(token),
+                        "{name} ring has non-head cycle at {token}"
+                    );
+                    let (_, next) = self
+                        .entries
+                        .get(token)
+                        .unwrap_or_else(|| panic!("{name} ring points to dead slot {token}"));
+                    token = next;
+                    if token == start {
+                        break;
+                    }
+                }
+            }
+            visited
+        };
+
+        let hot_ring = walk_ring(self.hot_head, "hot");
+        let cold_ring = walk_ring(self.cold_head, "cold");
+        let ghost_ring = walk_ring(self.ghost_head, "ghost");
+
+        #[derive(Default)]
+        struct RingStats {
+            num: usize,
+            nonzero: usize,
+            weight: u64,
+            pinned: u64,
+        }
+        let (mut hot, mut cold) = (RingStats::default(), RingStats::default());
+        let (mut num_non_resident, mut total_live) = (0, 0);
+        let mut seen_keys = std::collections::HashSet::new();
+        for (token, e) in self.entries.iter_from(None) {
+            let next = self.entries.get(token).unwrap().1;
+            total_live += 1;
+            if let Entry::Resident(Resident { key, .. })
+            | Entry::Placeholder(Placeholder { key, .. }) = e
+            {
+                assert!(seen_keys.insert(key), "duplicate resident/placeholder key");
+                assert!(
+                    self.map.find(self.hash(key), |&t| t == token).is_some(),
+                    "keyed token {token} missing from map"
+                );
+            }
             match e {
-                Entry::Resident(r) if r.state == ResidentState::Cold => {
-                    num_cold += 1;
-                    let weight = self.weighter.weight(&r.key, &r.value);
-                    if self.lifecycle.is_pinned(&r.key, &r.value) {
-                        weight_cold_pinned += weight;
-                    } else {
-                        weight_cold += weight;
-                    }
-                }
                 Entry::Resident(r) => {
-                    num_hot += 1;
                     let weight = self.weighter.weight(&r.key, &r.value);
-                    if self.lifecycle.is_pinned(&r.key, &r.value) {
-                        weight_hot_pinned += weight;
+                    let pinned = !accept_overweight && self.lifecycle.is_pinned(&r.key, &r.value);
+                    let (stats, ring, label) = if r.state == ResidentState::Cold {
+                        (&mut cold, &cold_ring, "cold")
                     } else {
-                        weight_hot += weight;
+                        (&mut hot, &hot_ring, "hot")
+                    };
+                    stats.num += 1;
+                    if weight == 0 {
+                        assert_eq!(next, token, "0-weight {label} entry not unlinked");
+                    } else {
+                        stats.nonzero += 1;
+                        assert!(
+                            ring.contains(&token),
+                            "nonzero {label} entry {token} missing from {label} ring"
+                        );
+                    }
+                    if pinned {
+                        stats.pinned += weight;
+                    } else {
+                        stats.weight += weight;
                     }
                 }
-                Entry::Ghost(_) => {
+                Entry::Ghost(ghost_hash) => {
                     num_non_resident += 1;
+                    assert!(
+                        ghost_ring.contains(&token),
+                        "ghost entry {token} missing from ghost ring"
+                    );
+                    assert!(
+                        self.map.find(*ghost_hash, |&t| t == token).is_some(),
+                        "ghost token {token} missing from map"
+                    );
                 }
-                Entry::Placeholder(_) => (),
+                Entry::Placeholder(_) => {
+                    assert_eq!(next, token, "placeholder not unlinked");
+                }
             }
         }
-        // eprintln!("-------------");
-        // dbg!(
-        //     num_hot,
-        //     num_cold,
-        //     num_non_resident,
-        //     weight_hot,
-        //     weight_hot_pinned,
-        //     weight_cold,
-        //     weight_cold_pinned,
-        //     self.num_hot,
-        //     self.num_cold,
-        //     self.num_non_resident,
-        //     self.weight_hot,
-        //     self.weight_cold,
-        //     self.weight_target_hot,
-        //     self.weight_capacity,
-        //     self.capacity_non_resident
-        // );
-        assert_eq!(num_hot, self.num_hot);
-        assert_eq!(num_cold, self.num_cold);
+        assert_eq!(hot_ring.len(), hot.nonzero, "hot ring size mismatch");
+        assert_eq!(cold_ring.len(), cold.nonzero, "cold ring size mismatch");
+        assert_eq!(
+            ghost_ring.len(),
+            num_non_resident,
+            "ghost ring size mismatch"
+        );
+        assert_eq!(self.map.len(), total_live, "map/slab entry count mismatch");
+        assert_eq!(hot.num, self.num_hot);
+        assert_eq!(cold.num, self.num_cold);
         assert_eq!(num_non_resident, self.num_non_resident);
-        assert_eq!(weight_hot + weight_hot_pinned, self.weight_hot);
-        assert_eq!(weight_cold + weight_cold_pinned, self.weight_cold);
+        assert_eq!(hot.weight + hot.pinned, self.weight_hot);
+        assert_eq!(cold.weight + cold.pinned, self.weight_cold);
         if !accept_overweight {
-            assert!(weight_hot + weight_cold <= self.weight_capacity);
+            assert!(hot.weight + cold.weight <= self.weight_capacity);
         }
         assert!(num_non_resident <= self.capacity_non_resident);
     }
