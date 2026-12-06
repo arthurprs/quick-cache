@@ -7,8 +7,7 @@ use std::{collections::BTreeMap, ops::Bound};
 #[derive(Debug, Arbitrary)]
 enum Op {
     Add { list: u8, key: u8 },
-    Remove { list: u8, key: u8 },
-    RemoveUnlinked(u8),
+    Remove { list: Option<u8>, key: u8 },
     Unlink { list: u8, key: u8 },
     ReUnlink(u8),
     Link { list: u8, key: u8 },
@@ -74,26 +73,19 @@ fuzz_target!(|input: Input| {
                 model.insert(k, (new_token, val.1));
             }
             Op::Remove { list, key } => {
-                let model = &mut models[(list % 3) as usize];
                 let k = key % key_mod;
-                let Some((token, expected_val)) = model.remove(&k) else {
+                let Some(((token, expected_val), expected_next)) = (match list {
+                    Some(list) => {
+                        let model = &mut models[(list % 3) as usize];
+                        model.remove(&k).map(|r| (r, next_in_ring(model, k)))
+                    }
+                    None => unlinked.remove(&k).map(|r| (r, None)),
+                }) else {
                     continue;
                 };
                 let ((rk, rv), next_token) = slab.remove(token).unwrap();
                 assert_eq!((rk, rv), (k, expected_val));
-                assert!(slab.get(token).is_none());
-                assert!(slab.get_mut(token).is_none());
-                assert_eq!(next_token, next_in_ring(model, k));
-                removed_tokens.push(token);
-            }
-            Op::RemoveUnlinked(key) => {
-                let k = key % key_mod;
-                let Some((token, expected_val)) = unlinked.remove(&k) else {
-                    continue;
-                };
-                let ((rk, rv), next_token) = slab.remove(token).unwrap();
-                assert_eq!((rk, rv), (k, expected_val));
-                assert_eq!(next_token, None);
+                assert_eq!(next_token, expected_next);
                 assert!(slab.get(token).is_none());
                 assert!(slab.get_mut(token).is_none());
                 removed_tokens.push(token);
