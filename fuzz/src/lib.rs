@@ -13,7 +13,9 @@ use std::{
 #[derive(Debug, Clone, Copy, Arbitrary)]
 pub enum HashMode {
     Normal(u32),
-    /// Masks hashes down to 0..=4 bits (1..=16 buckets) to force hash collisions
+    /// Hashes every key to 0 (100% hash collision across all keys).
+    Constant,
+    /// Masks hashes down to 1..=4 bits (2..=16 buckets) to force hash collisions
     /// across residents, ghosts, and placeholders.
     Colliding {
         seed: u32,
@@ -34,9 +36,13 @@ impl FuzzHasher {
                 inner: ahash::RandomState::with_seed(seed as usize),
                 mask: u64::MAX,
             },
+            HashMode::Constant => Self {
+                inner: ahash::RandomState::with_seed(0),
+                mask: 0,
+            },
             HashMode::Colliding { seed, bits } => Self {
                 inner: ahash::RandomState::with_seed(seed as usize),
-                mask: (1u64 << (bits % 5)) - 1,
+                mask: (1u64 << ((bits % 4) + 1)) - 1,
             },
         }
     }

@@ -213,7 +213,7 @@ fn handle_entry_result<'a>(
     res: SyncEntryResult<'a>,
     cache: &SyncCache,
     model: &mut ShadowModel<bool>,
-    guards: &mut Vec<(u8, SyncGuard<'a>)>,
+    guards: &mut Vec<(u8, bool, SyncGuard<'a>)>,
     published_seqs: &mut HashMap<u8, HashSet<u32>>,
     overweight_allowed: &mut bool,
 ) {
@@ -245,11 +245,11 @@ fn handle_entry_result<'a>(
                 .expect("entry Replaced missing key");
             assert_eq!(old_val.id(), exp.val.id());
             assert!(cache.peek(&k).is_none());
-            guards.push((k, g));
+            guards.push((k, true, g));
         }
         EntryResult::Vacant(g) => {
             assert!(!model.entries.contains_key(&k));
-            guards.push((k, g));
+            guards.push((k, true, g));
         }
         EntryResult::Timeout => {
             assert!(!model.entries.contains_key(&k));
@@ -280,7 +280,7 @@ fn poll_waiter<'a>(
     swap_waker: bool,
     cache: &SyncCache,
     model: &mut ShadowModel<bool>,
-    guards: &mut Vec<(u8, SyncGuard<'a>)>,
+    guards: &mut Vec<(u8, bool, SyncGuard<'a>)>,
     published_seqs: &mut HashMap<u8, HashSet<u32>>,
     overweight_allowed: &mut bool,
 ) -> bool {
@@ -322,7 +322,7 @@ fn poll_waiter<'a>(
                     );
                 }
                 assert!(!model.entries.contains_key(&k));
-                guards.push((k, g));
+                guards.push((k, true, g));
                 true
             }
         },
@@ -373,7 +373,7 @@ fn run(input: Input) {
     let mut overweight_allowed = false;
 
     {
-        let mut guards: Vec<(u8, SyncGuard<'_>)> = Vec::new();
+        let mut guards: Vec<(u8, bool, SyncGuard<'_>)> = Vec::new();
         let mut waiters: Vec<PendingWaiter<'_>> = Vec::new();
 
         for op in operations {
@@ -388,6 +388,11 @@ fn run(input: Input) {
                             .expect("single-threaded try_insert contended");
                     } else {
                         cache.insert_with_lifecycle(k, val.clone(), &mut lcs);
+                    }
+                    for (gk, live, _) in &mut guards {
+                        if *gk == k {
+                            *live = false;
+                        }
                     }
                     verify_sync_insert(
                         &cache,
@@ -492,6 +497,11 @@ fn run(input: Input) {
                     } else {
                         cache.remove(&k)
                     };
+                    for (gk, live, _) in &mut guards {
+                        if *gk == k {
+                            *live = false;
+                        }
+                    }
                     match (removed, model.entries.remove(&k)) {
                         (Some((rk, rv)), Some(exp)) => {
                             assert_eq!(rk, k);
@@ -533,7 +543,7 @@ fn run(input: Input) {
                         }
                         GuardResult::Guard(g) => {
                             assert!(!model.entries.contains_key(&k));
-                            guards.push((k, g));
+                            guards.push((k, true, g));
                         }
                         GuardResult::Timeout => {
                             assert!(!model.entries.contains_key(&k));
@@ -544,7 +554,7 @@ fn run(input: Input) {
                 Op::GetOrInsertWith { k, spec, fail } => {
                     let k = key_domain.map(k);
                     // Avoid blocking on a placeholder held by this same thread.
-                    if guards.iter().any(|(gk, _)| *gk == k)
+                    if guards.iter().any(|(gk, live, _)| *gk == k && *live)
                         || waiters.iter().any(|waiter| waiter.key == k)
                     {
                         continue;
@@ -671,11 +681,12 @@ fn run(input: Input) {
                         continue;
                     }
                     let idx = (idx as usize) % guards.len();
-                    let (k, g) = guards.swap_remove(idx);
+                    let (k, live, g) = guards.swap_remove(idx);
                     let val = model.make_value(spec);
                     let mut lcs = Vec::new();
                     match g.insert_with_lifecycle(val.clone(), &mut lcs) {
                         Ok(()) => {
+                            assert!(live, "invalidated guard for key {k} unexpectedly succeeded");
                             // A live placeholder publishes to waiters even if admission rejects it.
                             published_seqs.entry(k).or_default().insert(val.seq);
                             verify_sync_insert(
@@ -691,6 +702,7 @@ fn run(input: Input) {
                             );
                         }
                         Err(rv) => {
+                            assert!(!live, "live guard for key {k} unexpectedly failed");
                             assert!(lcs.is_empty(), "stale guard produced lifecycle events");
                             assert!(
                                 lifecycle.is_log_empty(),
@@ -727,6 +739,9 @@ fn run(input: Input) {
                     let prev_hits = cache.hits();
                     let prev_misses = cache.misses();
                     cache.clear();
+                    for (_, live, _) in &mut guards {
+                        *live = false;
+                    }
                     model.entries.clear();
                     overweight_allowed = false;
                     assert!(cache.is_empty());
