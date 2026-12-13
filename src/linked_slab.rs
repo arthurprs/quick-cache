@@ -274,6 +274,14 @@ impl<T> LinkedSlab<T> {
     pub fn memory_used(&self) -> usize {
         self.entries.len() * std::mem::size_of::<Entry<T>>()
     }
+
+    /// Get the memory allocated by LinkedSlab
+    ///
+    /// If cache key or value is some type like `Vec<T>`,
+    /// ounts the memory allocated in the heap.
+    pub fn memory_allocated(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<Entry<T>>()
+    }
 }
 
 #[cfg(test)]

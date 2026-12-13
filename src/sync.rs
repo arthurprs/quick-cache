@@ -912,6 +912,20 @@ impl<
         });
         total
     }
+
+    /// Get total memory allocated by cache data structures
+    ///
+    /// If cache key or value is some type like `Vec<T>`,
+    /// ounts the memory allocated in the heap.
+    pub fn memory_allocated(&self) -> MemoryUsed {
+        let mut total = MemoryUsed { entries: 0, map: 0 };
+        self.shards.iter().for_each(|shard| {
+            let shard_memory = shard.read().memory_allocated();
+            total.entries += shard_memory.entries;
+            total.map += shard_memory.map;
+        });
+        total
+    }
 }
 
 impl<Key, Val, We, B, L> std::fmt::Debug for Cache<Key, Val, We, B, L> {
