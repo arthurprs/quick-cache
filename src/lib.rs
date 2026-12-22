@@ -46,10 +46,10 @@
 //!
 //! # Approximate memory usage
 //!
-//! The memory overhead per entry is `21` bytes.
+//! The memory overhead per entry is `29` bytes.
 //!
 //! The memory usage of the cache data structures can be estimated as:
-//! `(size_of::<K>() + size_of::<V>() + 21) * (length * 1.5).next_power_of_two()`
+//! `(size_of::<K>() + size_of::<V>() + 29) * (length * 1.5).next_power_of_two()`
 //!
 //! Actual memory usage may vary depending on the cache options and the key and value types, which can have external
 //! allocations (e.g. `String`, `Vec`, etc.). The above formula only accounts for the cache's data structures.

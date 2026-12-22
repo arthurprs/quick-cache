@@ -1,7 +1,7 @@
 use std::{
     hash::{BuildHasher, Hash},
     hint::unreachable_unchecked,
-    mem::{self, MaybeUninit},
+    mem,
 };
 
 use hashbrown::HashTable;
@@ -82,45 +82,91 @@ enum ResidentState {
     Cold,
 }
 
-#[derive(Debug)]
-pub struct Resident<Key, Val> {
-    key: Key,
-    value: Val,
-    state: ResidentState,
-    referenced: AtomicU16,
-    /// Number of times this item has been accessed (read) since it became resident.
-    /// Incremented wherever a cache hit is recorded, unlike `referenced` which is
-    /// bounded by the eviction policy. Reset whenever the slot is reused for a new key.
-    #[cfg(feature = "stats")]
-    access_count: AtomicU64,
-}
+#[derive(Debug, Default)]
+struct RefCount(AtomicU16);
 
-impl<Key: Clone, Val: Clone> Clone for Resident<Key, Val> {
+impl RefCount {
     #[inline]
-    fn clone(&self) -> Self {
-        Self {
-            key: self.key.clone(),
-            value: self.value.clone(),
-            state: self.state,
-            referenced: self.referenced.load(atomic::Ordering::Relaxed).into(),
-            #[cfg(feature = "stats")]
-            access_count: self.access_count.load(atomic::Ordering::Relaxed).into(),
-        }
+    fn new(v: u16) -> Self {
+        Self(v.into())
+    }
+
+    #[inline]
+    fn load(&self) -> u16 {
+        self.0.load(atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn fetch_add(&self, val: u16) -> u16 {
+        self.0.fetch_add(val, atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut u16 {
+        self.0.get_mut()
     }
 }
 
-#[derive(Debug, Clone)]
-struct Placeholder<Key, Id, Shared> {
-    key: Key,
-    hot: ResidentState,
-    id: Id,
-    shared: Option<Shared>,
+impl Clone for RefCount {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self::new(self.load())
+    }
+}
+
+/// Number of times a resident item has been accessed (read) since it became resident.
+/// Incremented wherever a cache hit is recorded, unlike `referenced` which is
+/// bounded by the eviction policy. Reset whenever the slot is reused for a new key.
+/// Zero-sized when the `stats` feature is disabled.
+#[derive(Debug, Default)]
+struct AccessCount(#[cfg(feature = "stats")] AtomicU64);
+
+impl AccessCount {
+    #[cfg(feature = "stats")]
+    #[inline]
+    fn load(&self) -> u64 {
+        self.0.load(atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "stats")]
+    #[inline]
+    fn fetch_add(&self) {
+        self.0.fetch_add(1, atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(feature = "stats")]
+    #[inline]
+    fn inc_mut(&mut self) {
+        *self.0.get_mut() += 1;
+    }
+}
+
+impl Clone for AccessCount {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(
+            #[cfg(feature = "stats")]
+            self.load().into(),
+        )
+    }
 }
 
 #[derive(Clone)]
 enum Entry<Key, Val, Id, Shared = std::convert::Infallible> {
-    Resident(Resident<Key, Val>),
-    Placeholder(Placeholder<Key, Id, Shared>),
+    Resident {
+        hash: u64,
+        key: Key,
+        value: Val,
+        state: ResidentState,
+        referenced: RefCount,
+        access_count: AccessCount,
+    },
+    Placeholder {
+        key: Key,
+        hot: ResidentState,
+        id: Id,
+        shared: Option<Shared>,
+    },
     Ghost(u64),
 }
 
@@ -204,11 +250,9 @@ macro_rules! record_hit {
     ($self: expr) => {{
         $self.hits.fetch_add(1, atomic::Ordering::Relaxed);
     }};
-    ($self: expr, $resident: expr) => {{
+    ($self: expr, $access_count: expr) => {{
         $self.hits.fetch_add(1, atomic::Ordering::Relaxed);
-        $resident
-            .access_count
-            .fetch_add(1, atomic::Ordering::Relaxed);
+        $access_count.fetch_add();
     }};
 }
 #[cfg(feature = "stats")]
@@ -216,9 +260,9 @@ macro_rules! record_hit_mut {
     ($self: expr) => {{
         *$self.hits.get_mut() += 1;
     }};
-    ($self: expr, $resident: expr) => {{
+    ($self: expr, $access_count: expr) => {{
         *$self.hits.get_mut() += 1;
-        *$resident.access_count.get_mut() += 1;
+        $access_count.inc_mut();
     }};
 }
 #[cfg(feature = "stats")]
@@ -236,12 +280,16 @@ macro_rules! record_miss_mut {
 #[cfg(not(feature = "stats"))]
 macro_rules! record_hit {
     ($self: expr) => {{}};
-    ($self: expr, $resident: expr) => {{}};
+    ($self: expr, $access_count: expr) => {{
+        let _ = $access_count;
+    }};
 }
 #[cfg(not(feature = "stats"))]
 macro_rules! record_hit_mut {
     ($self: expr) => {{}};
-    ($self: expr, $resident: expr) => {{}};
+    ($self: expr, $access_count: expr) => {{
+        let _ = $access_count;
+    }};
 }
 #[cfg(not(feature = "stats"))]
 macro_rules! record_miss {
@@ -254,28 +302,28 @@ macro_rules! record_miss_mut {
 
 impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, Id> {
     fn placeholder_id(entry: &Entry<Key, Val, Id, Id::Shared>) -> Option<Id> {
-        let Entry::Placeholder(p) = entry else {
+        let Entry::Placeholder { id, .. } = entry else {
             return None;
         };
-        Some(p.id)
+        Some(*id)
     }
 
     pub fn shared_placeholder(&self, location: &PlaceholderLocation<Id>) -> Option<&Id::Shared> {
-        let (Entry::Placeholder(p), _) = self.entries.get(location.idx)? else {
+        let (Entry::Placeholder { id, shared, .. }, _) = self.entries.get(location.idx)? else {
             return None;
         };
-        let shared = p.shared.as_ref()?;
-        (p.id == location.id).then_some(shared)
+        let shared = shared.as_ref()?;
+        (*id == location.id).then_some(shared)
     }
 
     pub fn shared_placeholder_slot(
         &mut self,
         location: &PlaceholderLocation<Id>,
     ) -> Option<&mut Option<Id::Shared>> {
-        let (Entry::Placeholder(p), _) = self.entries.get_mut(location.idx)? else {
+        let (Entry::Placeholder { id, shared, .. }, _) = self.entries.get_mut(location.idx)? else {
             return None;
         };
-        (p.id == location.id).then_some(&mut p.shared)
+        (*id == location.id).then_some(shared)
     }
 
     pub fn share_placeholder(
@@ -285,10 +333,10 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
     ) -> &Id::Shared {
         let (entry, _) = self.entries.get_mut(location.idx).unwrap();
         debug_assert!(Self::placeholder_id(entry) == Some(location.id));
-        let Entry::Placeholder(p) = entry else {
+        let Entry::Placeholder { shared, .. } = entry else {
             unreachable!()
         };
-        p.shared.get_or_insert_with(create)
+        shared.get_or_insert_with(create)
     }
 
     pub fn remove_placeholder(&mut self, placeholder: &PlaceholderLocation<Id>) {
@@ -306,10 +354,10 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
 
     #[cold]
     fn cold_change_weight(&mut self, idx: Token, old_weight: u64, new_weight: u64) {
-        let Some((Entry::Resident(resident), _)) = self.entries.get_mut(idx) else {
+        let Some((Entry::Resident { state, .. }, _)) = self.entries.get_mut(idx) else {
             unsafe { unreachable_unchecked() };
         };
-        let (weight_ptr, target_head) = if resident.state == ResidentState::Hot {
+        let (weight_ptr, target_head) = if *state == ResidentState::Hot {
             (&mut self.weight_hot, &mut self.hot_head)
         } else {
             (&mut self.weight_cold, &mut self.cold_head)
@@ -366,8 +414,8 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
     pub fn clear(&mut self, wakes: &mut Id::WakeBatch) {
         // Mark notifications before dropping keys from the draining entries.
         for entry in self.entries.iter() {
-            if let Entry::Placeholder(p) = entry {
-                if let Some(shared) = p.shared.as_ref() {
+            if let Entry::Placeholder { shared, .. } = entry {
+                if let Some(shared) = shared.as_ref() {
                     Id::invalidate(shared, wakes);
                 }
             }
@@ -388,15 +436,15 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
         self.weight_cold = 0;
         self.map.clear();
         self.entries.drain().filter_map(|i| match i {
-            Entry::Resident(r) => Some((r.key, r.value)),
-            Entry::Placeholder(_) | Entry::Ghost(_) => None,
+            Entry::Resident { key, value, .. } => Some((key, value)),
+            Entry::Placeholder { .. } | Entry::Ghost(_) => None,
         })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&'_ Key, &'_ Val)> + '_ {
         self.entries.iter().filter_map(|i| match i {
-            Entry::Resident(r) => Some((&r.key, &r.value)),
-            Entry::Placeholder(_) | Entry::Ghost(_) => None,
+            Entry::Resident { key, value, .. } => Some((key, value)),
+            Entry::Placeholder { .. } | Entry::Ghost(_) => None,
         })
     }
 
@@ -407,8 +455,8 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
         self.entries
             .iter_from(continuation)
             .filter_map(|(token, i)| match i {
-                Entry::Resident(r) => Some((token, &r.key, &r.value)),
-                Entry::Placeholder(_) | Entry::Ghost(_) => None,
+                Entry::Resident { key, value, .. } => Some((token, key, value)),
+                Entry::Placeholder { .. } | Entry::Ghost(_) => None,
             })
     }
 }
@@ -465,7 +513,7 @@ impl<
     pub fn placeholder_count(&self) -> usize {
         self.entries
             .iter()
-            .filter(|e| matches!(e, Entry::Placeholder(_)))
+            .filter(|e| matches!(e, Entry::Placeholder { .. }))
             .count()
     }
 
@@ -526,9 +574,7 @@ impl<
         for (token, e) in self.entries.iter_from(None) {
             let next = self.entries.get(token).unwrap().1;
             total_live += 1;
-            if let Entry::Resident(Resident { key, .. })
-            | Entry::Placeholder(Placeholder { key, .. }) = e
-            {
+            if let Entry::Resident { key, .. } | Entry::Placeholder { key, .. } = e {
                 assert!(seen_keys.insert(key), "duplicate resident/placeholder key");
                 assert!(
                     self.map.find(self.hash(key), |&t| t == token).is_some(),
@@ -536,10 +582,17 @@ impl<
                 );
             }
             match e {
-                Entry::Resident(r) => {
-                    let weight = self.weighter.weight(&r.key, &r.value);
-                    let pinned = !accept_overweight && self.lifecycle.is_pinned(&r.key, &r.value);
-                    let (stats, ring, label) = if r.state == ResidentState::Cold {
+                Entry::Resident {
+                    hash,
+                    key,
+                    value,
+                    state,
+                    ..
+                } => {
+                    assert_eq!(*hash, self.hash(key), "resident cached hash mismatch");
+                    let weight = self.weighter.weight(key, value);
+                    let pinned = !accept_overweight && self.lifecycle.is_pinned(key, value);
+                    let (stats, ring, label) = if *state == ResidentState::Cold {
                         (&mut cold, &cold_ring, "cold")
                     } else {
                         (&mut hot, &hot_ring, "hot")
@@ -571,7 +624,7 @@ impl<
                         "ghost token {token} missing from map"
                     );
                 }
-                Entry::Placeholder(_) => {
+                Entry::Placeholder { .. } => {
                     assert_eq!(next, token, "placeholder not unlinked");
                 }
             }
@@ -611,11 +664,8 @@ impl<
         self.map.reserve(additional, |&idx| {
             let (entry, _) = self.entries.get(idx).unwrap();
             match entry {
-                Entry::Resident(Resident { key, .. })
-                | Entry::Placeholder(Placeholder { key, .. }) => {
-                    Self::hash_static(&self.hash_builder, key)
-                }
-                Entry::Ghost(non_resident_hash) => *non_resident_hash,
+                Entry::Resident { hash, .. } | Entry::Ghost(hash) => *hash,
+                Entry::Placeholder { key, .. } => Self::hash_static(&self.hash_builder, key),
             }
         })
     }
@@ -634,9 +684,9 @@ impl<
                 self.entries
                     .iter_from(continuation)
                     .find_map(|(idx, entry)| match entry {
-                        Entry::Resident(r) if !f(&r.key, &r.value) => {
-                            Some((idx, self.hash(&r.key)))
-                        }
+                        Entry::Resident {
+                            hash, key, value, ..
+                        } if !f(key, value) => Some((idx, *hash)),
                         _ => None,
                     });
             let Some((idx, hash)) = candidate else {
@@ -683,71 +733,80 @@ impl<
         key: &'a Q,
         ghost: &'a mut Option<Token>,
     ) -> impl FnMut(&Token) -> bool + 'a {
-        move |&idx| match entries.get(idx).unwrap().0 {
-            Entry::Resident(Resident { key: stored, .. })
-            | Entry::Placeholder(Placeholder { key: stored, .. }) => key.equivalent(stored),
-            Entry::Ghost(ghost_hash) if *ghost_hash == hash => {
-                *ghost = Some(idx);
-                false
-            }
-            _ => false,
+        move |&idx| {
+            let stored = match entries.get(idx).unwrap().0 {
+                Entry::Resident {
+                    hash: stored_hash,
+                    key: stored,
+                    ..
+                } if *stored_hash == hash => stored,
+                Entry::Placeholder { key: stored, .. } => stored,
+                Entry::Ghost(ghost_hash) if *ghost_hash == hash => {
+                    *ghost = Some(idx);
+                    return false;
+                }
+                _ => return false,
+            };
+            key.equivalent(stored)
         }
     }
 
     #[inline]
-    fn search_resident<Q>(&self, hash: u64, k: &Q) -> Option<(Token, &Resident<Key, Val>)>
+    fn search_resident<Q>(&self, hash: u64, k: &Q) -> Option<Token>
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let mut resident = MaybeUninit::uninit();
         self.map
             .find(hash, |&idx| {
                 let (entry, _) = self.entries.get(idx).unwrap();
-                match entry {
-                    Entry::Resident(r) if k.equivalent(&r.key) => {
-                        resident.write(r);
-                        true
-                    }
-                    _ => false,
-                }
+                matches!(
+                    entry,
+                    Entry::Resident {
+                        hash: stored_hash,
+                        key,
+                        ..
+                    } if *stored_hash == hash && k.equivalent(key)
+                )
             })
-            .map(|idx| {
-                // Safety: we found a successful entry in `get` above,
-                // thus resident is initialized.
-                (*idx, unsafe { resident.assume_init() })
-            })
+            .copied()
     }
 
     pub fn contains<Q>(&self, hash: u64, key: &Q) -> bool
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        self.map
-            .find(hash, |&idx| {
-                let (entry, _) = self.entries.get(idx).unwrap();
-                matches!(entry, Entry::Resident(r) if key.equivalent(&r.key))
-            })
-            .is_some()
+        self.search_resident(hash, key).is_some()
     }
 
     pub fn get_key_value<Q>(&self, hash: u64, key: &Q) -> Option<(&Key, &Val)>
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        if let Some((_, resident)) = self.search_resident(hash, key) {
-            let referenced = resident.referenced.load(atomic::Ordering::Relaxed);
-            // Attempt to avoid contention on hot items, which may have their counters maxed out
-            if referenced < MAX_F {
-                // While extremely unlikely, this increment can theoretically overflow.
-                // Even if that happens there's no impact correctness wise.
-                resident.referenced.fetch_add(1, atomic::Ordering::Relaxed);
-            }
-            record_hit!(self, resident);
-            Some((&resident.key, &resident.value))
-        } else {
+        let Some(idx) = self.search_resident(hash, key) else {
             record_miss!(self);
-            None
+            return None;
+        };
+        let (
+            Entry::Resident {
+                key,
+                value,
+                referenced,
+                access_count,
+                ..
+            },
+            _,
+        ) = (unsafe { self.entries.get_unchecked(idx) })
+        else {
+            unsafe { unreachable_unchecked() };
+        };
+        // Attempt to avoid contention on hot items, which may have their counters maxed out
+        if referenced.load() < MAX_F {
+            // While extremely unlikely, this increment can theoretically overflow.
+            // Even if that happens there's no impact correctness wise.
+            referenced.fetch_add(1);
         }
+        record_hit!(self, access_count);
+        Some((key, value))
     }
 
     #[inline]
@@ -762,21 +821,30 @@ impl<
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let Some((idx, _)) = self.search_resident(hash, key) else {
+        let Some(idx) = self.search_resident(hash, key) else {
             record_miss_mut!(self);
             return None;
         };
-        let (Entry::Resident(resident), _) = (unsafe { self.entries.get_mut_unchecked(idx) })
+        let (
+            Entry::Resident {
+                key,
+                value,
+                referenced,
+                access_count,
+                ..
+            },
+            _,
+        ) = (unsafe { self.entries.get_mut_unchecked(idx) })
         else {
             unsafe { unreachable_unchecked() };
         };
-        if *resident.referenced.get_mut() < MAX_F {
-            *resident.referenced.get_mut() += 1;
+        if *referenced.get_mut() < MAX_F {
+            *referenced.get_mut() += 1;
         }
-        record_hit_mut!(self, resident);
+        record_hit_mut!(self, access_count);
 
-        let old_weight = self.weighter.weight(&resident.key, &resident.value);
-        let value = &raw mut resident.value;
+        let old_weight = self.weighter.weight(key, value);
+        let value = &raw mut *value;
         Some(RefMut {
             value,
             _guard: WeightGuard {
@@ -790,8 +858,8 @@ impl<
 
     #[inline]
     pub fn peek_token(&self, token: Token) -> Option<&Val> {
-        if let Some((Entry::Resident(resident), _)) = self.entries.get(token) {
-            Some(&resident.value)
+        if let Some((Entry::Resident { value, .. }, _)) = self.entries.get(token) {
+            Some(value)
         } else {
             None
         }
@@ -799,9 +867,9 @@ impl<
 
     #[inline]
     pub fn peek_token_mut(&mut self, token: Token) -> Option<RefMut<'_, Key, Val, We, B, L, Id>> {
-        if let Some((Entry::Resident(resident), _)) = self.entries.get_mut(token) {
-            let old_weight = self.weighter.weight(&resident.key, &resident.value);
-            let value = &raw mut resident.value;
+        if let Some((Entry::Resident { key, value, .. }, _)) = self.entries.get_mut(token) {
+            let old_weight = self.weighter.weight(key, value);
+            let value = &raw mut *value;
             Some(RefMut {
                 value,
                 _guard: WeightGuard {
@@ -820,8 +888,12 @@ impl<
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let (_, resident) = self.search_resident(hash, key)?;
-        Some(&resident.value)
+        let idx = self.search_resident(hash, key)?;
+        let (Entry::Resident { value, .. }, _) = (unsafe { self.entries.get_unchecked(idx) })
+        else {
+            unsafe { unreachable_unchecked() };
+        };
+        Some(value)
     }
 
     /// Returns per-item statistics for a resident key without affecting its hotness
@@ -831,9 +903,14 @@ impl<
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let (_, resident) = self.search_resident(hash, key)?;
+        let idx = self.search_resident(hash, key)?;
+        let (Entry::Resident { access_count, .. }, _) =
+            (unsafe { self.entries.get_unchecked(idx) })
+        else {
+            unsafe { unreachable_unchecked() };
+        };
         Some(crate::ItemStats {
-            access_count: resident.access_count.load(atomic::Ordering::Relaxed),
+            access_count: access_count.load(),
         })
     }
 
@@ -841,7 +918,7 @@ impl<
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let (idx, _) = self.search_resident(hash, key)?;
+        let idx = self.search_resident(hash, key)?;
         self.peek_token_mut(idx)
     }
 
@@ -857,8 +934,8 @@ impl<
             return self.remove_internal(hash, ghost?);
         };
         let idx = *entry.get();
-        if let Some((Entry::Placeholder(p), _)) = self.entries.get(idx) {
-            if let Some(shared) = p.shared.as_ref() {
+        if let Some((Entry::Placeholder { shared, .. }, _)) = self.entries.get(idx) {
+            if let Some(shared) = shared.as_ref() {
                 Id::invalidate(shared, wakes);
             }
         }
@@ -871,8 +948,12 @@ impl<
         Q: Hash + Equivalent<Key> + ?Sized,
         F: FnOnce(&Val) -> bool,
     {
-        let (idx, resident) = self.search_resident(hash, key)?;
-        if f(&resident.value) {
+        let idx = self.search_resident(hash, key)?;
+        let (Entry::Resident { value, .. }, _) = (unsafe { self.entries.get_unchecked(idx) })
+        else {
+            unsafe { unreachable_unchecked() };
+        };
+        if f(value) {
             self.remove_internal(hash, idx)
         } else {
             None
@@ -880,23 +961,22 @@ impl<
     }
 
     pub fn remove_token(&mut self, token: Token) -> Option<(Key, Val)> {
-        let Some((Entry::Resident(resident), _)) = self.entries.get(token) else {
+        let Some((Entry::Resident { hash, .. }, _)) = self.entries.get(token) else {
             return None;
         };
-        let hash = Self::hash_static(&self.hash_builder, &resident.key);
+        let hash = *hash;
         self.remove_internal(hash, token)
     }
 
     pub fn remove_next(&mut self, continuation: Option<Token>) -> Option<(Token, Key, Val)> {
-        let (token, key, _) = self
+        let (token, hash) = self
             .entries
             .iter_from(continuation)
             .filter_map(|(token, i)| match i {
-                Entry::Resident(r) => Some((token, &r.key, &r.value)),
-                Entry::Placeholder(_) | Entry::Ghost(_) => None,
+                Entry::Resident { hash, .. } => Some((token, *hash)),
+                Entry::Placeholder { .. } | Entry::Ghost(_) => None,
             })
             .next()?;
-        let hash = Self::hash_static(&self.hash_builder, key);
         self.remove_internal(hash, token)
             .map(|(k, v)| (token, k, v))
     }
@@ -910,15 +990,17 @@ impl<
         let mut result = None;
         let (entry, next) = self.entries.remove(idx).unwrap();
         let list_head = match entry {
-            Entry::Resident(r) => {
-                let weight = self.weighter.weight(&r.key, &r.value);
-                result = Some((r.key, r.value));
-                if r.state == ResidentState::Hot {
+            Entry::Resident {
+                key, value, state, ..
+            } => {
+                let weight = self.weighter.weight(&key, &value);
+                result = Some((key, value));
+                if state == ResidentState::Hot {
                     self.num_hot -= 1;
                     self.weight_hot -= weight;
                     &mut self.hot_head
                 } else {
-                    debug_assert!(r.state == ResidentState::Cold);
+                    debug_assert!(state == ResidentState::Cold);
                     self.num_cold -= 1;
                     self.weight_cold -= weight;
                     &mut self.cold_head
@@ -929,7 +1011,7 @@ impl<
                 self.num_non_resident -= 1;
                 &mut self.ghost_head
             }
-            Entry::Placeholder(_) => return None,
+            Entry::Placeholder { .. } => return None,
         };
         if *list_head == Some(idx) {
             *list_head = next;
@@ -945,14 +1027,22 @@ impl<
         };
         loop {
             let (entry, next) = self.entries.get_mut(idx).unwrap();
-            let Entry::Resident(resident) = entry else {
+            let Entry::Resident {
+                hash,
+                key,
+                value,
+                state,
+                referenced,
+                ..
+            } = entry
+            else {
                 unsafe { unreachable_unchecked() };
             };
-            debug_assert_eq!(resident.state, ResidentState::Cold);
-            if *resident.referenced.get_mut() != 0 {
-                *resident.referenced.get_mut() -= 1;
-                resident.state = ResidentState::Hot;
-                let weight = self.weighter.weight(&resident.key, &resident.value);
+            debug_assert_eq!(*state, ResidentState::Cold);
+            if *referenced.get_mut() != 0 {
+                *referenced.get_mut() -= 1;
+                *state = ResidentState::Hot;
+                let weight = self.weighter.weight(key, value);
                 self.weight_hot += weight;
                 self.weight_cold -= weight;
                 self.num_hot += 1;
@@ -964,7 +1054,7 @@ impl<
                 return true;
             }
 
-            if self.lifecycle.is_pinned(&resident.key, &resident.value) {
+            if self.lifecycle.is_pinned(key, value) {
                 if Some(next) == self.cold_head {
                     return self.advance_hot(lcs);
                 }
@@ -972,15 +1062,14 @@ impl<
                 continue;
             }
 
-            self.weight_cold -= self.weighter.weight(&resident.key, &resident.value);
-            self.lifecycle
-                .before_evict(lcs, &resident.key, &mut resident.value);
-            if self.weighter.weight(&resident.key, &resident.value) == 0 {
+            self.weight_cold -= self.weighter.weight(key, value);
+            self.lifecycle.before_evict(lcs, key, value);
+            if self.weighter.weight(key, value) == 0 {
                 self.cold_head = self.entries.unlink(idx);
                 return true;
             }
-            let hash = Self::hash_static(&self.hash_builder, &resident.key);
-            let Entry::Resident(evicted) = mem::replace(entry, Entry::Ghost(hash)) else {
+            let hash = *hash;
+            let Entry::Resident { key, value, .. } = mem::replace(entry, Entry::Ghost(hash)) else {
                 // Safety: we had a mut reference to the Resident inside entry until the previous line
                 unsafe { core::hint::unreachable_unchecked() };
             };
@@ -995,8 +1084,7 @@ impl<
             if self.num_non_resident > self.capacity_non_resident {
                 self.advance_ghost();
             }
-            self.lifecycle
-                .on_evict_cold(lcs, evicted.key, evicted.value);
+            self.lifecycle.on_evict_cold(lcs, key, value);
             return true;
         }
     }
@@ -1010,14 +1098,20 @@ impl<
         };
         loop {
             let (entry, next) = self.entries.get_mut(idx).unwrap();
-            let Entry::Resident(resident) = entry else {
+            let Entry::Resident {
+                hash,
+                key,
+                value,
+                state,
+                referenced,
+                ..
+            } = entry
+            else {
                 unsafe { unreachable_unchecked() };
             };
-            debug_assert_eq!(resident.state, ResidentState::Hot);
-            if self.lifecycle.is_pinned(&resident.key, &resident.value) {
-                *resident.referenced.get_mut() = (*resident.referenced.get_mut())
-                    .min(MAX_F)
-                    .saturating_sub(1);
+            debug_assert_eq!(*state, ResidentState::Hot);
+            if self.lifecycle.is_pinned(key, value) {
+                *referenced.get_mut() = (*referenced.get_mut()).min(MAX_F).saturating_sub(1);
                 if Some(next) == self.hot_head {
                     if unpinned == 0 {
                         // All entries are pinned
@@ -1030,25 +1124,25 @@ impl<
                 continue;
             }
             unpinned += 1;
-            if *resident.referenced.get_mut() != 0 {
-                *resident.referenced.get_mut() = (*resident.referenced.get_mut()).min(MAX_F) - 1;
+            if *referenced.get_mut() != 0 {
+                *referenced.get_mut() = (*referenced.get_mut()).min(MAX_F) - 1;
                 idx = next;
                 continue;
             }
-            self.weight_hot -= self.weighter.weight(&resident.key, &resident.value);
-            self.lifecycle
-                .before_evict(lcs, &resident.key, &mut resident.value);
-            if self.weighter.weight(&resident.key, &resident.value) == 0 {
+            self.weight_hot -= self.weighter.weight(key, value);
+            self.lifecycle.before_evict(lcs, key, value);
+            if self.weighter.weight(key, value) == 0 {
                 self.hot_head = self.entries.unlink(idx);
             } else {
                 self.num_hot -= 1;
-                let hash = Self::hash_static(&self.hash_builder, &resident.key);
-                let Some((Entry::Resident(evicted), next)) = self.entries.remove(idx) else {
+                let hash = *hash;
+                let Some((Entry::Resident { key, value, .. }, next)) = self.entries.remove(idx)
+                else {
                     // Safety: we had a mut reference to the Resident under `idx` until the previous line
                     unsafe { core::hint::unreachable_unchecked() };
                 };
                 self.hot_head = next;
-                self.lifecycle.on_evict_hot(lcs, evicted.key, evicted.value);
+                self.lifecycle.on_evict_hot(lcs, key, value);
                 self.map_remove(hash, idx);
             }
             return true;
@@ -1072,7 +1166,7 @@ impl<
         &mut self,
         lcs: &mut L::RequestState,
         idx: Token,
-        (key, value): (Key, Val),
+        (hash, key, value): (u64, Key, Val),
         weight: u64,
         strategy: InsertStrategy,
         wakes: &mut Id::WakeBatch,
@@ -1082,10 +1176,13 @@ impl<
         let referenced;
         let enter_state;
         match entry {
-            Entry::Resident(resident) => {
-                enter_state = resident.state;
-                referenced = resident
-                    .referenced
+            Entry::Resident {
+                state,
+                referenced: r,
+                ..
+            } => {
+                enter_state = *state;
+                referenced = r
                     .get_mut()
                     .saturating_add(
                         !matches!(strategy, InsertStrategy::Replace { soft: true }) as u16
@@ -1099,30 +1196,35 @@ impl<
                 referenced = 0;
                 enter_state = ResidentState::Hot;
             }
-            Entry::Placeholder(ph) => {
-                if let Some(shared) = ph.shared.as_ref() {
+            Entry::Placeholder { hot, shared, .. } => {
+                if let Some(shared) = shared.as_ref() {
                     Id::invalidate(shared, wakes);
                 }
                 referenced = 1;
-                enter_state = ph.hot;
+                enter_state = *hot;
             }
         }
 
         let evicted = mem::replace(
             entry,
-            Entry::Resident(Resident {
+            Entry::Resident {
+                hash,
                 key,
                 value,
                 state: enter_state,
-                referenced: referenced.into(),
-                #[cfg(feature = "stats")]
+                referenced: RefCount::new(referenced),
                 access_count: Default::default(),
-            }),
+            },
         );
         match evicted {
-            Entry::Resident(evicted) => {
-                debug_assert_eq!(evicted.state, enter_state);
-                let evicted_weight = self.weighter.weight(&evicted.key, &evicted.value);
+            Entry::Resident {
+                key: evicted_key,
+                value: evicted_value,
+                state: evicted_state,
+                ..
+            } => {
+                debug_assert_eq!(evicted_state, enter_state);
+                let evicted_weight = self.weighter.weight(&evicted_key, &evicted_value);
                 let list_head = if enter_state == ResidentState::Hot {
                     self.weight_hot -= evicted_weight;
                     self.weight_hot += weight;
@@ -1142,11 +1244,11 @@ impl<
                 }
                 match enter_state {
                     ResidentState::Hot => {
-                        self.lifecycle.on_evict_hot(lcs, evicted.key, evicted.value)
+                        self.lifecycle.on_evict_hot(lcs, evicted_key, evicted_value)
                     }
                     ResidentState::Cold => {
                         self.lifecycle
-                            .on_evict_cold(lcs, evicted.key, evicted.value)
+                            .on_evict_cold(lcs, evicted_key, evicted_value)
                     }
                 }
             }
@@ -1162,7 +1264,7 @@ impl<
                     self.hot_head = Some(self.entries.link(idx, self.hot_head));
                 }
             }
-            Entry::Placeholder(_) => {
+            Entry::Placeholder { .. } => {
                 let list_head = if enter_state == ResidentState::Hot {
                     self.num_hot += 1;
                     self.weight_hot += weight;
@@ -1187,11 +1289,8 @@ impl<
         self.map.insert_unique(hash, idx, |&i| {
             let (entry, _) = self.entries.get(i).unwrap();
             match entry {
-                Entry::Resident(Resident { key, .. })
-                | Entry::Placeholder(Placeholder { key, .. }) => {
-                    Self::hash_static(&self.hash_builder, key)
-                }
-                Entry::Ghost(hash) => *hash,
+                Entry::Resident { hash, .. } | Entry::Ghost(hash) => *hash,
+                Entry::Placeholder { key, .. } => Self::hash_static(&self.hash_builder, key),
             }
         });
     }
@@ -1218,9 +1317,9 @@ impl<
             Some((entry, _)) if Self::placeholder_id(entry) == Some(placeholder.id) => entry,
             _ => return Err(value),
         };
-        let Entry::Placeholder(Placeholder {
+        let Entry::Placeholder {
             key, hot, shared, ..
-        }) = mem::replace(entry, Entry::Ghost(0))
+        } = mem::replace(entry, Entry::Ghost(0))
         else {
             unreachable!()
         };
@@ -1241,14 +1340,14 @@ impl<
         if self.weight_hot + weight <= self.weight_target_hot {
             placeholder_hot = ResidentState::Hot;
         }
-        *entry = Entry::Resident(Resident {
+        *entry = Entry::Resident {
+            hash: placeholder.hash,
             key,
             value,
             state: placeholder_hot,
-            referenced: (referenced as u16).into(),
-            #[cfg(feature = "stats")]
+            referenced: RefCount::new(referenced as u16),
             access_count: Default::default(),
-        });
+        };
 
         let list_head = if placeholder_hot == ResidentState::Hot {
             self.num_hot += 1;
@@ -1303,7 +1402,7 @@ impl<
         }
 
         if let Some(idx) = self.search(hash, &key) {
-            return self.insert_existing(lcs, idx, (key, value), weight, strategy, wakes);
+            return self.insert_existing(lcs, idx, (hash, key, value), weight, strategy, wakes);
         } else if matches!(strategy, InsertStrategy::Replace { .. }) {
             return Err((key, value));
         }
@@ -1322,14 +1421,14 @@ impl<
             self.weight_cold += weight;
             (ResidentState::Cold, &mut self.cold_head)
         };
-        let idx = self.entries.insert(Entry::Resident(Resident {
+        let idx = self.entries.insert(Entry::Resident {
+            hash,
             key,
             value,
             state,
             referenced: Default::default(),
-            #[cfg(feature = "stats")]
             access_count: Default::default(),
-        }));
+        });
         if weight != 0 {
             *list_head = Some(self.entries.link(idx, *list_head));
         }
@@ -1349,16 +1448,16 @@ impl<
     ) -> Result<(), (Key, Val)> {
         if let Some(idx) = self.search(hash, &key) {
             match self.entries.get(idx).unwrap().0 {
-                Entry::Resident(resident) => {
-                    let prev_state = resident.state;
+                Entry::Resident { state, .. } => {
+                    let prev_state = *state;
                     let (ek, ev) = self.remove_internal(hash, idx).unwrap();
                     match prev_state {
                         ResidentState::Hot => self.lifecycle.on_evict_hot(lcs, ek, ev),
                         ResidentState::Cold => self.lifecycle.on_evict_cold(lcs, ek, ev),
                     }
                 }
-                Entry::Placeholder(p) if matches!(strategy, InsertStrategy::Insert) => {
-                    if let Some(shared) = p.shared.as_ref() {
+                Entry::Placeholder { shared, .. } if matches!(strategy, InsertStrategy::Insert) => {
+                    if let Some(shared) = shared.as_ref() {
                         Id::invalidate(shared, wakes);
                     }
                     self.remove_internal(hash, idx);
@@ -1383,15 +1482,24 @@ impl<
     {
         let idx = self.search(hash, key);
         if let Some(idx) = idx {
-            if let Some((Entry::Resident(resident), _)) = self.entries.get_mut(idx) {
-                if *resident.referenced.get_mut() < MAX_F {
-                    *resident.referenced.get_mut() += 1;
+            if let Some((
+                Entry::Resident {
+                    value,
+                    referenced,
+                    access_count,
+                    ..
+                },
+                _,
+            )) = self.entries.get_mut(idx)
+            {
+                if *referenced.get_mut() < MAX_F {
+                    *referenced.get_mut() += 1;
                 }
-                record_hit_mut!(self, resident);
+                record_hit_mut!(self, access_count);
                 unsafe {
                     // Rustc gets insanely confused returning references from mut borrows
                     // Safety: value will have the same lifetime as `resident`
-                    let value_ptr: *const Val = &resident.value;
+                    let value_ptr: *const Val = value;
                     return Ok((idx, &*value_ptr));
                 }
             }
@@ -1422,16 +1530,16 @@ impl<
         let idx = self.search(hash, key);
         if let Some(idx) = idx {
             let shard = self as *mut _;
-            if let Some((Entry::Resident(r), _)) = self.entries.get_mut(idx) {
+            if let Some((Entry::Resident { key, value, .. }, _)) = self.entries.get_mut(idx) {
                 // Call the callback inside a WeightGuard scope: if it panics
                 // after mutating the value, the guard recomputes weight on drop.
                 // SAFETY: key/value point into the Resident entry at idx, alive
                 // for the duration of the callback.
                 let action = {
-                    let (key_ptr, val_ptr) = (&r.key as *const Key, &mut r.value as *mut Val);
+                    let (key_ptr, val_ptr) = (key as *const Key, value as *mut Val);
                     let _guard = WeightGuard::<Key, Val, We, B, L, Id> {
                         idx,
-                        old_weight: self.weighter.weight(&r.key, &r.value),
+                        old_weight: self.weighter.weight(key, value),
                         shard,
                     };
                     on_occupied(unsafe { &*key_ptr }, unsafe { &mut *val_ptr })
@@ -1439,14 +1547,22 @@ impl<
 
                 return match action {
                     EntryAction::Retain(t) => {
-                        let Some((Entry::Resident(resident), _)) = self.entries.get_mut(idx) else {
+                        let Some((
+                            Entry::Resident {
+                                referenced,
+                                access_count,
+                                ..
+                            },
+                            _,
+                        )) = self.entries.get_mut(idx)
+                        else {
                             // SAFETY: we had a mut reference to the Resident under `idx` until the previous line
                             unsafe { unreachable_unchecked() };
                         };
-                        if *resident.referenced.get_mut() < MAX_F {
-                            *resident.referenced.get_mut() += 1;
+                        if *referenced.get_mut() < MAX_F {
+                            *referenced.get_mut() += 1;
                         }
-                        record_hit_mut!(self, resident);
+                        record_hit_mut!(self, access_count);
                         EntryOrPlaceholder::Kept(t)
                     }
                     EntryAction::Remove => {
@@ -1459,12 +1575,18 @@ impl<
                             idx,
                             id: Id::new(&mut self.placeholder_context),
                         };
-                        let Some((Entry::Resident(r), _)) = self.entries.get_mut(idx) else {
+                        let Some((
+                            Entry::Resident {
+                                key, value, state, ..
+                            },
+                            _,
+                        )) = self.entries.get_mut(idx)
+                        else {
                             // SAFETY: we had a mut reference to the Resident under `idx` until the previous line
                             unsafe { unreachable_unchecked() };
                         };
-                        let state = r.state;
-                        let current_weight = self.weighter.weight(&r.key, &r.value);
+                        let state = *state;
+                        let current_weight = self.weighter.weight(key, value);
                         let list_head = if state == ResidentState::Hot {
                             self.num_hot -= 1;
                             self.weight_hot -= current_weight;
@@ -1481,16 +1603,18 @@ impl<
                             }
                         }
                         let (entry, _) = unsafe { self.entries.get_mut_unchecked(idx) };
-                        let Entry::Resident(r) = mem::replace(entry, Entry::Ghost(0)) else {
+                        let Entry::Resident { key, value, .. } =
+                            mem::replace(entry, Entry::Ghost(0))
+                        else {
                             unsafe { unreachable_unchecked() }
                         };
-                        *entry = Entry::Placeholder(Placeholder {
-                            key: r.key,
+                        *entry = Entry::Placeholder {
+                            key,
                             hot: state,
                             id: shared.id,
                             shared: None,
-                        });
-                        EntryOrPlaceholder::Replaced(shared, r.value)
+                        };
+                        EntryOrPlaceholder::Replaced(shared, value)
                     }
                 };
             }
@@ -1518,7 +1642,7 @@ impl<
         if let Some(idx) = idx {
             let (entry, _) = unsafe { self.entries.get_mut_unchecked(idx) };
             match entry {
-                Entry::Placeholder(_) => {
+                Entry::Placeholder { .. } => {
                     record_hit_mut!(self);
                     (
                         PlaceholderLocation {
@@ -1535,12 +1659,12 @@ impl<
                         idx,
                         id: Id::new(&mut self.placeholder_context),
                     };
-                    *entry = Entry::Placeholder(Placeholder {
+                    *entry = Entry::Placeholder {
                         key: key.to_owned(),
                         hot: ResidentState::Hot,
                         id: shared.id,
                         shared: None,
-                    });
+                    };
                     self.num_non_resident -= 1;
                     let next = self.entries.unlink(idx);
                     if self.ghost_head == Some(idx) {
@@ -1549,7 +1673,7 @@ impl<
                     record_miss_mut!(self);
                     (shared, true)
                 }
-                Entry::Resident(_) => unsafe { unreachable_unchecked() },
+                Entry::Resident { .. } => unsafe { unreachable_unchecked() },
             }
         } else {
             let idx = self.entries.next_free();
@@ -1558,12 +1682,12 @@ impl<
                 idx,
                 id: Id::new(&mut self.placeholder_context),
             };
-            let idx_ = self.entries.insert(Entry::Placeholder(Placeholder {
+            let idx_ = self.entries.insert(Entry::Placeholder {
                 key: key.to_owned(),
                 hot: ResidentState::Cold,
                 id: shared.id,
                 shared: None,
-            }));
+            });
             debug_assert_eq!(idx, idx_);
             self.map_insert(hash, idx);
             record_miss_mut!(self);
@@ -1624,10 +1748,10 @@ impl<Key, Val, We: Weighter<Key, Val>, B, L, Id: PlaceholderId<Val>> Drop
         unsafe {
             let shard = &mut *self.shard;
             let (entry, _) = shard.entries.get_unchecked(self.idx);
-            let Entry::Resident(r) = entry else {
+            let Entry::Resident { key, value, .. } = entry else {
                 unreachable_unchecked()
             };
-            let new_weight = shard.weighter.weight(&r.key, &r.value);
+            let new_weight = shard.weighter.weight(key, value);
             if self.old_weight != new_weight {
                 shard.cold_change_weight(self.idx, self.old_weight, new_weight);
             }
@@ -1833,11 +1957,12 @@ mod tests {
     #[test]
     fn entry_overhead() {
         use std::mem::size_of;
-        // Pinned-toolchain layout: sync IDs provide a niche; unsync stores no ID.
+        // Inline variants pack the discriminant alongside Resident/Placeholder fields,
+        // so both sync and unsync pay 16 bytes for (u64, u64) (+8 with `stats`).
         #[cfg(feature = "stats")]
-        let sync_overhead = 24;
+        let overhead = 24;
         #[cfg(not(feature = "stats"))]
-        let sync_overhead = 16;
+        let overhead = 16;
         assert_eq!(
             size_of::<
                 Entry<
@@ -1847,15 +1972,84 @@ mod tests {
                     crate::shim::sync::Arc<crate::sync_placeholder::Placeholder<u64>>,
                 >,
             >() - size_of::<[u64; 2]>(),
-            sync_overhead
+            overhead
         );
-        #[cfg(not(feature = "stats"))]
-        let unsync_overhead = 8;
-        #[cfg(feature = "stats")]
-        let unsync_overhead = 16;
         assert_eq!(
             size_of::<Entry<u64, u64, ()>>() - size_of::<[u64; 2]>(),
-            unsync_overhead
+            overhead
+        );
+    }
+
+    #[test]
+    fn resident_operations_do_not_rehash() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        #[derive(Clone, Default)]
+        struct CountingBuildHasher(Arc<AtomicUsize>);
+
+        impl BuildHasher for CountingBuildHasher {
+            type Hasher = DefaultHasher;
+            fn build_hasher(&self) -> Self::Hasher {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                DefaultHasher::new()
+            }
+        }
+
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut shard: CacheShard<
+            u64,
+            u64,
+            crate::UnitWeighter,
+            CountingBuildHasher,
+            crate::unsync::DefaultLifecycle<u64, u64>,
+            (),
+        > = CacheShard::new(
+            DEFAULT_HOT_ALLOCATION,
+            0.5,
+            8,
+            crate::UnitWeighter,
+            CountingBuildHasher(count.clone()),
+            crate::unsync::DefaultLifecycle::default(),
+        );
+
+        // Precompute hashes externally so shard operations never call build_hasher unless rehashing.
+        let mut hashes = Vec::new();
+        for k in 0..32u64 {
+            hashes.push(shard.hash(&k));
+        }
+        count.store(0, Ordering::Relaxed);
+
+        // Inserts causing cold promotions, hot evictions, cold->ghost evictions, and map growth.
+        for (k, &h) in hashes.iter().enumerate() {
+            let k = k as u64;
+            shard
+                .insert(&mut (), h, k, k, InsertStrategy::Insert, &mut ())
+                .unwrap();
+            // Touch every other key so both hot and cold evictions happen.
+            if k.is_multiple_of(2) {
+                assert_eq!(shard.get(h, &k), Some(&k));
+            }
+        }
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "eviction and table growth must reuse cached resident hashes"
+        );
+
+        // Reserve (rehash), retain, remove_token, remove_next must also reuse cached hashes.
+        shard.reserve(64);
+        shard.retain(|k, _| !k.is_multiple_of(3));
+        let token = shard.iter_from(None).next().map(|(token, _, _)| token);
+        if let Some(token) = token {
+            assert!(shard.remove_token(token).is_some());
+        }
+        let _ = shard.remove_next(None);
+        assert_eq!(
+            count.load(Ordering::Relaxed),
+            0,
+            "reserve, retain, remove_token, and remove_next must reuse cached resident hashes"
         );
     }
 }
