@@ -131,6 +131,8 @@ enum Entry<Key, Val, Id, Shared = std::convert::Infallible> {
         referenced: AtomicU16,
         access_count: AccessCount,
     },
+    /// Transient load slot; omits `hash: u64` so `sync::Cache` small-value
+    /// entries stay at 32 bytes instead of spilling to 40 bytes.
     Placeholder {
         key: Key,
         hot: ResidentState,
@@ -754,9 +756,7 @@ impl<
         Q: Hash + Equivalent<Key> + ?Sized,
     {
         let idx = self.search_resident(hash, key)?;
-        // SAFETY: `search_resident` only returns `Some(idx)` for a live `Entry::Resident`
-        // slot, and `&self` prevents concurrent mutation before this unpack.
-        let (
+        let Some((
             Entry::Resident {
                 key,
                 value,
@@ -765,10 +765,9 @@ impl<
                 ..
             },
             _,
-        ) = (unsafe { self.entries.get_unchecked(idx) })
+        )) = self.entries.get(idx)
         else {
-            // SAFETY: `search_resident` verified the entry is `Entry::Resident`.
-            unsafe { unreachable_unchecked() };
+            unreachable!();
         };
         Some((
             idx,
@@ -1955,8 +1954,12 @@ mod tests {
                 panic!("Equivalent::equivalent called despite mismatched cached u64 hash");
             }
         }
+        // Flip a middle bit (preserving low h1 bucket bits and top-7 h2 tag)
+        // so both `search_resident` and `match_key` visit `live_key`'s bucket
+        // and short-circuit on `*stored_hash == hash` before `Equivalent::equivalent`.
         let (&live_key, _) = shard.iter().next().unwrap();
-        let colliding_h2 = hash_for(live_key) ^ 1;
+        let colliding_h2 = hash_for(live_key) ^ (1 << 16);
         assert_eq!(shard.get(colliding_h2, &PanicEq), None);
+        assert_eq!(shard.search(colliding_h2, &PanicEq), None);
     }
 }
