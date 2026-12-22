@@ -50,6 +50,17 @@ impl Bucket {
     }
 
     #[inline(always)]
+    fn tail(head: usize, len: usize) -> usize {
+        // `head < 15` and `len <= 15` keep the result in `0..15`; masking `& 0xf`
+        // lets LLVM prove `< 16` without a runtime branch or bounds check.
+        (if head >= len {
+            head - len
+        } else {
+            head + SLOTS_PER_BUCKET - len
+        }) & 0xf
+    }
+
+    #[inline(always)]
     fn insert(&mut self, fp: u32) {
         debug_assert_eq!(fp & 1, 1);
         let head = self.head();
@@ -60,11 +71,7 @@ impl Bucket {
         } else {
             head + 1
         };
-        let next_len = if len < SLOTS_PER_BUCKET {
-            len + 1
-        } else {
-            SLOTS_PER_BUCKET
-        };
+        let next_len = (len + 1).min(SLOTS_PER_BUCKET);
         self.set_meta(next_head, next_len);
     }
 
@@ -80,20 +87,14 @@ impl Bucket {
         if mask == 0 {
             return false;
         }
-        let idx = mask.trailing_zeros() as usize;
+        let idx = (mask.trailing_zeros() as usize) & 0xf;
         let head = self.head();
         let len = self.len();
-        let tail = if head >= len {
-            head - len
-        } else {
-            head + SLOTS_PER_BUCKET - len
-        };
-        debug_assert!(idx < SLOTS_PER_BUCKET && len > 0);
-        if idx < SLOTS_PER_BUCKET && tail < SLOTS_PER_BUCKET {
-            self.words[idx] = self.words[tail];
-            self.words[tail] = 0;
-            self.set_meta(head, len - 1);
-        }
+        let tail = Self::tail(head, len);
+        debug_assert!(idx < SLOTS_PER_BUCKET && tail < SLOTS_PER_BUCKET && len > 0);
+        self.words[idx] = self.words[tail];
+        self.words[tail] = 0;
+        self.set_meta(head, len - 1);
         true
     }
 
@@ -113,29 +114,23 @@ impl Bucket {
     /// Merges two sibling buckets during a 2x shrink, retaining up to 15 of the
     /// newest distinct entries interleaved from oldest to newest.
     fn merge(a: &Self, b: &Self) -> Self {
-        let len_a = a.len();
-        let len_b = b.len();
         let mut kept = [0u32; SLOTS_PER_BUCKET];
         let mut count = 0usize;
-        let mut oa = 0usize;
-        let mut ob = 0usize;
         // Walk newest-to-oldest, alternating between siblings so neither half
         // starves the other, and skip duplicate fingerprints left over from a
         // prior grow -> shrink before sibling copies aged out.
-        while count < SLOTS_PER_BUCKET && (oa < len_a || ob < len_b) {
-            let take_a = oa < len_a && (ob >= len_b || oa <= ob);
-            let fp = if take_a {
-                let fp = a.nth_from_newest(oa);
-                oa += 1;
-                fp
-            } else {
-                let fp = b.nth_from_newest(ob);
-                ob += 1;
-                fp
-            };
-            if !kept[..count].contains(&fp) {
-                kept[count] = fp;
-                count += 1;
+        'outer: for offset in 0..a.len().max(b.len()) {
+            for bucket in [a, b] {
+                if offset < bucket.len() {
+                    let fp = bucket.nth_from_newest(offset);
+                    if !kept[..count].contains(&fp) {
+                        kept[count] = fp;
+                        count += 1;
+                        if count == SLOTS_PER_BUCKET {
+                            break 'outer;
+                        }
+                    }
+                }
             }
         }
 
@@ -158,11 +153,7 @@ impl Bucket {
         );
         assert!(head < SLOTS_PER_BUCKET, "bucket head {head} out of range");
         assert!(len <= SLOTS_PER_BUCKET, "bucket len {len} out of range");
-        let tail = if head >= len {
-            head - len
-        } else {
-            head + SLOTS_PER_BUCKET - len
-        };
+        let tail = Self::tail(head, len);
         for offset in 0..SLOTS_PER_BUCKET {
             let idx = (tail + offset) % SLOTS_PER_BUCKET;
             let word = self.words[idx];
@@ -235,7 +226,7 @@ impl GhostFilter {
     /// reallocate. Preserves recent ghost entries across grows and shrinks.
     pub fn resize(&mut self, target: usize) {
         if target == 0 {
-            self.buckets = Box::new([]);
+            self.clear();
             return;
         }
         let current = self.buckets.len();
@@ -258,28 +249,17 @@ impl GhostFilter {
         }
 
         if desired > current {
-            let mut next = vec![Bucket::ZERO; desired].into_boxed_slice();
-            for chunk in next.chunks_exact_mut(current) {
-                chunk.copy_from_slice(&self.buckets);
-            }
-            self.buckets = next;
+            self.buckets = self.buckets.repeat(desired / current).into_boxed_slice();
         } else {
-            // Merge sibling halves in place until one halving step remains,
-            // avoiding log2(current / desired) intermediate allocations.
-            let mut cur = mem::take(&mut self.buckets);
-            let mut cur_len = cur.len();
-            while cur_len >> 1 > desired {
-                let half = cur_len >> 1;
-                for i in 0..half {
-                    cur[i] = Bucket::merge(&cur[i], &cur[i + half]);
+            // Merge sibling halves in place so multi-step shrinks allocate once.
+            let mut cur_len = current;
+            while cur_len > desired {
+                cur_len >>= 1;
+                for i in 0..cur_len {
+                    self.buckets[i] = Bucket::merge(&self.buckets[i], &self.buckets[i + cur_len]);
                 }
-                cur_len = half;
             }
-            let mut next = vec![Bucket::ZERO; desired].into_boxed_slice();
-            for i in 0..desired {
-                next[i] = Bucket::merge(&cur[i], &cur[i + desired]);
-            }
-            self.buckets = next;
+            self.buckets = self.buckets[..desired].into();
         }
     }
 
@@ -318,9 +298,7 @@ impl GhostFilter {
 
 fn nearest_buckets(target: usize) -> usize {
     let ceil_buckets = target.div_ceil(SLOTS_PER_BUCKET).max(1);
-    let upper = ceil_buckets
-        .checked_next_power_of_two()
-        .unwrap_or(1usize << (usize::BITS - 1));
+    let upper = ceil_buckets.next_power_of_two();
     let lower = upper >> 1;
     if lower > 0
         && target.saturating_mul(5) < lower.saturating_mul(SLOTS_PER_BUCKET).saturating_mul(7)
@@ -487,37 +465,23 @@ mod tests {
     #[test]
     fn hysteresis_prevents_oscillation() {
         let mut filter = GhostFilter::new();
-        filter.resize(240); // 16 buckets (cap 240)
-        assert_eq!(filter.buckets.len(), 16);
-
-        // Inside deadband (150..=360) must not resize.
-        filter.resize(350);
-        assert_eq!(filter.buckets.len(), 16);
-        filter.resize(160);
-        assert_eq!(filter.buckets.len(), 16);
-
-        // Above 360 grows to 32 buckets (cap 480).
-        filter.resize(361);
-        assert_eq!(filter.buckets.len(), 32);
-
-        // Immediately dropping back to 350 stays at 32 (deadband 300..=720).
-        filter.resize(350);
-        assert_eq!(filter.buckets.len(), 32);
-        filter.resize(300);
-        assert_eq!(filter.buckets.len(), 32);
-
-        // Below 300 shrinks back to 16.
-        filter.resize(299);
-        assert_eq!(filter.buckets.len(), 16);
-
-        // Minimum non-zero size stays at 1 bucket on further small targets.
-        filter.resize(1);
-        assert_eq!(filter.buckets.len(), 1);
-        filter.resize(1);
-        assert_eq!(filter.buckets.len(), 1);
-
-        // Target 0 frees all buckets.
-        filter.resize(0);
+        // (target, expected_buckets): deadbands are 150..=360 (16) and 300..=720 (32).
+        for (target, expected_buckets) in [
+            (240, 16),
+            (350, 16),
+            (160, 16),
+            (361, 32),
+            (350, 32),
+            (300, 32),
+            (299, 16),
+            (1, 1),
+            (1, 1),
+            (0, 0),
+        ] {
+            filter.resize(target);
+            assert_eq!(filter.buckets.len(), expected_buckets, "target={target}");
+            filter.validate();
+        }
         assert!(!filter.is_active());
         assert_eq!(filter.memory_used(), 0);
     }

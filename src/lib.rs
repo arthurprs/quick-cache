@@ -58,8 +58,8 @@
 //! allocations (e.g. `String`, `Vec`, etc.). The above formula only accounts for the cache's data structures.
 //!
 //! `G` is the configured ghost allocation specified in [`OptionsBuilder::ghost_allocation`],
-//! which is `0.5` by default. Ghost buckets are allocated lazily on the first eviction and
-//! sampled periodically as resident counts change.
+//! which is `0.5` by default. Ghost buckets are allocated lazily on the first eviction, and
+//! ghost capacity is resampled periodically as resident counts change.
 //!
 //! # Hasher
 //!
