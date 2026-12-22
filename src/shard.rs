@@ -536,7 +536,7 @@ impl<
             "ghosts_until_sample must be >= 1"
         );
         if self.weight_capacity == 0 || self.ghost_allocation == 0.0 {
-            assert!(self.ghosts.is_empty());
+            assert!(!self.ghosts.is_active());
         }
 
         let walk_ring = |head: Option<Token>, name: &str| {
@@ -1258,8 +1258,8 @@ impl<
         referenced: bool,
         mut value: Val,
     ) -> Result<(), Val> {
-        // Final owners stop accepting joins while this shard lock is held.
-        let (key, mut placeholder_hot, shared) = match self.entries.get_mut(placeholder.idx) {
+        // Final owners detach `shared` before calling `replace_placeholder`.
+        let (key, mut placeholder_hot) = match self.entries.get(placeholder.idx) {
             Some((
                 Entry::Placeholder {
                     key,
@@ -1268,10 +1268,12 @@ impl<
                     shared,
                 },
                 _,
-            )) if *id == placeholder.id => (&*key, *hot, shared.take()),
+            )) if *id == placeholder.id => {
+                debug_assert!(shared.is_none());
+                (key, *hot)
+            }
             _ => return Err(value),
         };
-        drop(shared);
 
         let mut weight = self.weighter.weight(key, &value);
         // don't admit if it won't fit within the budget
@@ -1644,9 +1646,11 @@ impl<
             .clamp(new_weight_capacity.min(1), new_weight_capacity);
 
         while self.weight() > self.weight_capacity && self.advance_cold(lcs) {}
-        if self.ghost_allocation > 0.0 && !self.ghosts.is_empty() {
-            self.update_ghost_capacity();
-            if self.ghosts.is_empty() {
+        if self.ghost_allocation > 0.0 {
+            if self.ghosts.is_active() {
+                self.update_ghost_capacity();
+            }
+            if !self.ghosts.is_active() {
                 self.ghosts_until_sample = 1;
             }
         }
@@ -1654,10 +1658,8 @@ impl<
 
     #[cold]
     fn update_ghost_capacity(&mut self) {
+        debug_assert!(self.ghost_allocation > 0.0);
         self.ghosts_until_sample = GHOST_SAMPLE_INTERVAL;
-        if self.ghost_allocation == 0.0 {
-            return;
-        }
         let target = if self.weight_capacity == 0 {
             0
         } else {
@@ -1755,6 +1757,41 @@ mod tests {
         assert_eq!(cache.remove(&2), Some((2, 2)));
         assert_eq!(cache.remove(&99), None);
         assert_eq!(cache.peek(&0), Some(&0));
+        // Ghost for `1` was cleared by `remove(&99)`, so reinserting `1` admits it to Cold (not Hot).
+        cache.insert(1, 1);
+        cache.insert(3, 3);
+        assert_eq!(cache.peek(&0), Some(&0));
+        assert_eq!(cache.peek(&1), None);
+        assert_eq!(cache.peek(&3), Some(&3));
+    }
+
+    #[test]
+    fn placeholder_promotes_ghost_to_hot() {
+        let mut shard = CacheShard::<_, _, _, _, _, ()>::new(
+            0.5,
+            1.0,
+            2,
+            crate::UnitWeighter,
+            crate::DefaultHashBuilder::default(),
+            crate::unsync::DefaultLifecycle::default(),
+        );
+        for k in 0..3u64 {
+            let h = shard.hash(&k);
+            shard
+                .insert(&mut (), h, k, k, InsertStrategy::Insert, &mut ())
+                .unwrap();
+        }
+        // Key 1 was evicted from Cold into GhostFilter; loading via placeholder promotes it to Hot.
+        let h1 = shard.hash(&1);
+        let (loc, is_new) = shard.get_or_placeholder(h1, &1).unwrap_err();
+        assert!(is_new);
+        shard.replace_placeholder(&mut (), &loc, false, 1).unwrap();
+        let h3 = shard.hash(&3);
+        shard
+            .insert(&mut (), h3, 3, 3, InsertStrategy::Insert, &mut ())
+            .unwrap();
+        assert_eq!(shard.peek(h1, &1), Some(&1));
+        assert_eq!(shard.peek(h3, &3), Some(&3));
     }
 
     #[test]
@@ -1785,11 +1822,11 @@ mod tests {
             insert(&mut shard, key, u64::from(key >= 2));
         }
         assert_eq!(shard.ghosts.slot_capacity(), 15);
-        assert_eq!(shard.ghosts.len(), 1);
+        assert_eq!(shard.ghosts.entry_count(), 1);
         assert_eq!(shard.ghosts_until_sample, GHOST_SAMPLE_INTERVAL);
 
         insert(&mut shard, 11, 4);
-        assert_eq!(shard.ghosts.len(), 5);
+        assert_eq!(shard.ghosts.entry_count(), 5);
 
         // Stop after 254 ghost additions since the first sample; next addition resamples.
         for key in 12..262 {
@@ -1798,21 +1835,20 @@ mod tests {
         assert_eq!(shard.ghosts_until_sample, 1);
         insert(&mut shard, 262, 4);
         assert_eq!(shard.ghosts_until_sample, GHOST_SAMPLE_INTERVAL);
-        assert_eq!(shard.ghosts.slot_capacity(), 15);
 
         shard.set_capacity(0, &mut ());
         assert_eq!(shard.len(), 2);
-        assert!(shard.ghosts.is_empty());
+        assert!(!shard.ghosts.is_active());
         assert_eq!(shard.ghosts_until_sample, 1);
 
         shard.set_capacity(8, &mut ());
-        assert!(shard.ghosts.is_empty());
+        assert!(!shard.ghosts.is_active());
         assert_eq!(shard.ghosts_until_sample, 1);
         for key in 20..=28 {
             insert(&mut shard, key, 1);
         }
         assert_eq!(shard.ghosts.slot_capacity(), 15);
-        assert_eq!(shard.ghosts.len(), 1);
+        assert_eq!(shard.ghosts.entry_count(), 1);
 
         for key in [0, 1] {
             let hash = shard.hash(&key);
@@ -1820,20 +1856,20 @@ mod tests {
         }
         shard.set_capacity(1, &mut ());
         assert_eq!(shard.len(), 1);
-        assert!(shard.ghosts.is_empty());
+        assert!(!shard.ghosts.is_active());
         assert_eq!(shard.ghosts_until_sample, 1);
 
         // Weightless entries allow the resident count to grow at the same capacity.
         for (key, weight) in [(0, 0), (1, 0), (29, 1), (30, 1)] {
             insert(&mut shard, key, weight);
         }
-        assert_eq!(shard.ghosts.len(), 1);
+        assert_eq!(shard.ghosts.entry_count(), 1);
 
         drop(shard.drain());
-        assert!(shard.ghosts.is_empty());
+        assert!(!shard.ghosts.is_active());
         assert_eq!(shard.ghosts_until_sample, 1);
         shard.set_capacity(1, &mut ());
-        assert!(shard.ghosts.is_empty());
+        assert!(!shard.ghosts.is_active());
         assert_eq!(shard.ghosts_until_sample, 1);
         for key in 0..3 {
             insert(&mut shard, key, 1);
@@ -1856,7 +1892,7 @@ mod tests {
                 .unwrap();
         }
         warmup.set_capacity(2000, &mut ());
-        assert!(warmup.ghosts.is_empty());
+        assert!(!warmup.ghosts.is_active());
         assert_eq!(warmup.ghosts_until_sample, 1);
         for key in 10..2010u64 {
             let h = warmup.hash(&key);
@@ -1865,6 +1901,35 @@ mod tests {
                 .unwrap();
         }
         assert!(warmup.ghosts.slot_capacity() >= 960);
+
+        // Pausing with set_capacity(0) (both before first eviction and with >255 cold items)
+        // must rearm ghosts_until_sample = 1 so ghosts activate on the first eviction after restore.
+        let mut paused = CacheShard::<_, _, _, _, _, ()>::new(
+            0.0,
+            0.5,
+            300,
+            crate::UnitWeighter,
+            crate::DefaultHashBuilder::default(),
+            crate::unsync::DefaultLifecycle::default(),
+        );
+        for key in 0..300u64 {
+            let h = paused.hash(&key);
+            paused
+                .insert(&mut (), h, key, key, InsertStrategy::Insert, &mut ())
+                .unwrap();
+        }
+        paused.set_capacity(0, &mut ());
+        assert!(!paused.ghosts.is_active());
+        assert_eq!(paused.ghosts_until_sample, 1);
+        paused.set_capacity(300, &mut ());
+        for key in 0..301u64 {
+            let h = paused.hash(&key);
+            paused
+                .insert(&mut (), h, key, key, InsertStrategy::Insert, &mut ())
+                .unwrap();
+        }
+        assert!(paused.ghosts.is_active());
+        assert_eq!(paused.ghosts.entry_count(), 1);
     }
 
     #[test]
@@ -1920,7 +1985,7 @@ mod tests {
             }
         }
         assert_eq!(shard.len(), 8);
-        assert!(shard.ghosts.len() > 0);
+        assert!(shard.ghosts.entry_count() > 0);
 
         // Placeholder -> resident promotion copies placeholder.hash without rehashing.
         let placeholder_hash = hash_for(100);

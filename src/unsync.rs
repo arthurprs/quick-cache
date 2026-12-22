@@ -639,17 +639,20 @@ mod tests {
 
     #[test]
     fn reserve_ignores_ghost_filter() {
-        let mut cache = Cache::new(12);
+        let mut cache = Cache::new(16);
         // Pre-eviction reserve must not allocate ghost buckets.
-        cache.reserve(12);
+        cache.reserve(16);
         assert_eq!(cache.memory_used().ghosts, 0);
+        // 17 inserts cause 1 eviction (at most 1 tombstone in the 32-bucket table,
+        // leaving growth_left >= 11 on both 16-wide SSE2 and 8-wide NEON hashbrown).
         for key in 0..17 {
             cache.insert(key, key);
         }
         assert!(cache.memory_used().ghosts > 0);
         let map_bytes = cache.memory_used().map;
-        // Map holds 12 residents (capacity 14); reserving 2 more fits without reallocating.
-        cache.reserve(2);
+        // Reserving 10 fits in remaining map capacity without reallocating;
+        // inflating for ghost headroom would exceed growth_left and grow the map.
+        cache.reserve(10);
         assert_eq!(cache.memory_used().map, map_bytes);
     }
 

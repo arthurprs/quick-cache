@@ -11,7 +11,7 @@ const SLOTS_PER_BUCKET: usize = 15;
 /// bucket metadata word (whose bit 0 is always `0`).
 #[inline(always)]
 fn fingerprint(hash: u64) -> u32 {
-    (((hash >> 32) as u32) ^ (hash as u32).rotate_right(13)) | 1
+    (((hash >> 32) as u32) ^ (hash as u32).rotate_right(16)) | 1
 }
 
 /// One 64-byte cache-line bucket holding a 15-entry circular FIFO of odd 31-bit
@@ -123,13 +123,7 @@ impl Bucket {
         // starves the other, and skip duplicate fingerprints left over from a
         // prior grow -> shrink before sibling copies aged out.
         while count < SLOTS_PER_BUCKET && (oa < len_a || ob < len_b) {
-            let take_a = if oa >= len_a {
-                false
-            } else if ob >= len_b {
-                true
-            } else {
-                oa <= ob
-            };
+            let take_a = oa < len_a && (ob >= len_b || oa <= ob);
             let fp = if take_a {
                 let fp = a.nth_from_newest(oa);
                 oa += 1;
@@ -155,10 +149,13 @@ impl Bucket {
     #[cfg(any(fuzzing, test))]
     fn validate(&self) {
         let meta = self.words[15];
-        assert_eq!(meta & 1, 0, "bucket metadata bit 0 must stay 0");
-        assert_eq!(meta >> 16, 0, "bucket metadata upper bits must stay 0");
         let head = self.head();
         let len = self.len();
+        assert_eq!(
+            meta,
+            ((head as u32) << 1) | ((len as u32) << 8),
+            "bucket metadata {meta:#x} has invalid unused bits"
+        );
         assert!(head < SLOTS_PER_BUCKET, "bucket head {head} out of range");
         assert!(len <= SLOTS_PER_BUCKET, "bucket len {len} out of range");
         let tail = if head >= len {
@@ -207,9 +204,10 @@ impl GhostFilter {
         }
     }
 
+    /// Returns true once ghost buckets have been allocated.
     #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.buckets.is_empty()
+    pub fn is_active(&self) -> bool {
+        !self.buckets.is_empty()
     }
 
     #[inline]
@@ -228,7 +226,7 @@ impl GhostFilter {
     }
 
     #[cfg(test)]
-    pub fn len(&self) -> usize {
+    pub fn entry_count(&self) -> usize {
         self.buckets.iter().map(Bucket::len).sum()
     }
 
@@ -270,7 +268,7 @@ impl GhostFilter {
             // avoiding log2(current / desired) intermediate allocations.
             let mut cur = mem::take(&mut self.buckets);
             let mut cur_len = cur.len();
-            while cur_len > desired * 2 {
+            while cur_len >> 1 > desired {
                 let half = cur_len >> 1;
                 for i in 0..half {
                     cur[i] = Bucket::merge(&cur[i], &cur[i + half]);
@@ -436,9 +434,9 @@ mod tests {
         filter.resize(30); // 2 buckets
         assert_eq!(filter.buckets.len(), 2);
         filter.validate();
-        assert_eq!(filter.len(), 30);
+        assert_eq!(filter.entry_count(), 30);
 
-        // Every one of the last 10 inserted entries should survive a 4x shrink.
+        // Most of the last 10 inserted entries should survive a 4x shrink.
         let recent_hits = hashes[190..].iter().filter(|&&h| filter.take(h)).count();
         assert!(
             recent_hits >= 8,
@@ -449,54 +447,41 @@ mod tests {
 
     #[test]
     fn bucket_merge_dedup_and_asymmetric() {
-        // Grow -> shrink deduplicates identical sibling copies without losing entries.
-        let mut full = Bucket::ZERO;
-        for i in 0..15u64 {
-            full.insert(fingerprint(hash_key(i)));
-        }
-        let merged = Bucket::merge(&full, &full);
-        merged.validate();
-        assert_eq!(merged.len(), 15);
-        let mut check = merged;
-        for i in 0..15u64 {
-            let fp = fingerprint(hash_key(i));
-            assert!(check.take(fp), "missing deduplicated entry {i}");
-            assert!(!check.take(fp), "duplicate entry {i} survived merge");
-        }
-        assert_eq!(check.len(), 0);
-
-        // Non-overflow merge keeps all entries from both sides.
-        let mut a = Bucket::ZERO;
-        let mut b = Bucket::ZERO;
-        for i in 0..6u64 {
-            a.insert(fingerprint(hash_key(100 + i)));
-        }
-        for i in 0..5u64 {
-            b.insert(fingerprint(hash_key(200 + i)));
-        }
-        let mut both = Bucket::merge(&a, &b);
-        both.validate();
-        assert_eq!(both.len(), 11);
-        for i in 0..6u64 {
-            assert!(both.take(fingerprint(hash_key(100 + i))));
-        }
-        for i in 0..5u64 {
-            assert!(both.take(fingerprint(hash_key(200 + i))));
-        }
-
-        // Asymmetric overflow (15 + 2) keeps both entries from small half + 13 newest from full half.
-        let mut small = Bucket::ZERO;
-        small.insert(fingerprint(hash_key(300)));
-        small.insert(fingerprint(hash_key(301)));
-        for mut asym in [Bucket::merge(&full, &small), Bucket::merge(&small, &full)] {
-            asym.validate();
-            assert_eq!(asym.len(), 15);
-            assert!(asym.take(fingerprint(hash_key(300))));
-            assert!(asym.take(fingerprint(hash_key(301))));
-            for i in 2..15u64 {
-                assert!(asym.take(fingerprint(hash_key(i))));
+        let bucket_from = |keys: std::ops::Range<u64>| {
+            let mut b = Bucket::ZERO;
+            for k in keys {
+                b.insert(fingerprint(hash_key(k)));
             }
-        }
+            b
+        };
+        let assert_takes_exact = |mut b: Bucket, expected: &[u64]| {
+            b.validate();
+            assert_eq!(b.len(), expected.len());
+            for &k in expected {
+                let fp = fingerprint(hash_key(k));
+                assert!(b.take(fp), "missing expected key {k}");
+                assert!(!b.take(fp), "duplicate key {k} survived merge");
+            }
+            assert_eq!(b.len(), 0);
+        };
+
+        // Wrapped full bucket (0..20 leaves 5..20 with head = 5) deduplicates cleanly on grow -> shrink.
+        let full = bucket_from(0..20);
+        assert_takes_exact(Bucket::merge(&full, &full), &(5..20).collect::<Vec<_>>());
+
+        // Non-overflow merge retains all entries from both siblings.
+        let a = bucket_from(100..106);
+        let b = bucket_from(200..205);
+        let mut both_expected: Vec<u64> = (100..106).collect();
+        both_expected.extend(200..205);
+        assert_takes_exact(Bucket::merge(&a, &b), &both_expected);
+
+        // Asymmetric overflow (15 + 2) keeps both small-half entries + 13 newest from full half.
+        let small = bucket_from(300..302);
+        let mut asym_expected: Vec<u64> = (7..20).collect();
+        asym_expected.extend(300..302);
+        assert_takes_exact(Bucket::merge(&full, &small), &asym_expected);
+        assert_takes_exact(Bucket::merge(&small, &full), &asym_expected);
     }
 
     #[test]
@@ -525,9 +510,15 @@ mod tests {
         filter.resize(299);
         assert_eq!(filter.buckets.len(), 16);
 
+        // Minimum non-zero size stays at 1 bucket on further small targets.
+        filter.resize(1);
+        assert_eq!(filter.buckets.len(), 1);
+        filter.resize(1);
+        assert_eq!(filter.buckets.len(), 1);
+
         // Target 0 frees all buckets.
         filter.resize(0);
-        assert!(filter.is_empty());
+        assert!(!filter.is_active());
         assert_eq!(filter.memory_used(), 0);
     }
 }
