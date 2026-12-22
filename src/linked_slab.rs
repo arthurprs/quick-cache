@@ -40,14 +40,8 @@ impl<T> LinkedSlab<T> {
         }
     }
 
-    const MIN_CAP: usize = if std::mem::size_of::<Entry<T>>() > 1024 {
-        1
-    } else {
-        4
-    };
-
     /// Computes the next capacity using power-of-two subdivision steps:
-    /// - `< 64`: 2x (starting at 4, or 1 when `size_of::<Entry<T>>() > 1024`, capped at 96)
+    /// - `< 64`: 2x (starting at 4, or 1 when `size_of::<Entry<T>>() > 1024`)
     /// - `64..1024`: 2 subdivisions per octave (`64, 96, 128, 192, 256, ...`)
     /// - `>= 1024`: 4 subdivisions per octave (`1024, 1280, 1536, 1792, 2048, ...`)
     ///
@@ -55,26 +49,30 @@ impl<T> LinkedSlab<T> {
     /// size-class allocators and OS pages, and bound on-grid slab over-allocation
     /// to <= 25% for large shards instead of 100%.
     fn next_capacity(cap: usize) -> usize {
-        if cap < 64 {
-            return (cap * 2).max(Self::MIN_CAP).min(96);
-        }
-        let shift = if cap < 1024 { 1 } else { 2 };
-        let step = 1usize << (cap.ilog2() - shift);
-        let base = cap.saturating_add(step >> 1) & !(step - 1);
-        let next_step = 1usize << (base.ilog2() - if base < 1024 { 1 } else { 2 });
-        base.saturating_add(next_step)
+        let min_cap = const {
+            if std::mem::size_of::<Entry<T>>() > 1024 {
+                1
+            } else {
+                4
+            }
+        };
+        let min = cap.saturating_add((cap >> 3) + 1).max(min_cap);
+        let shift = if min < 64 {
+            0
+        } else if min < 1024 {
+            1
+        } else {
+            2
+        };
+        let step = 1usize << (min.ilog2() - shift);
+        min.checked_next_multiple_of(step).unwrap_or(usize::MAX)
     }
 
     #[cold]
     #[inline(never)]
     fn reserve_slow(&mut self, additional: usize) {
-        let cap = self.entries.capacity();
-        let Some(required) = self.entries.len().checked_add(additional) else {
-            self.entries.reserve_exact(additional);
-            return;
-        };
-        let target = required.max(Self::next_capacity(cap));
-        self.entries.reserve_exact(target - self.entries.len());
+        let grow = Self::next_capacity(self.entries.capacity()) - self.entries.len();
+        self.entries.reserve_exact(additional.max(grow));
     }
 
     /// The number of entries the slab can hold without reallocating.
@@ -375,16 +373,23 @@ mod tests {
                 "next_capacity not monotonic: f({}) = {prev} > f({cap}) = {next}",
                 cap - 1
             );
-            if cap >= 64 {
-                let step = 1usize << (next.ilog2() - if next < 1024 { 1 } else { 2 });
-                assert_eq!(
-                    next & (step - 1),
-                    0,
-                    "next_capacity({cap}) = {next} is off-grid (step {step})"
-                );
-            }
+            let shift = if next < 64 {
+                0
+            } else if next < 1024 {
+                1
+            } else {
+                2
+            };
+            let step = 1usize << (next.ilog2() - shift);
+            assert_eq!(
+                next & (step - 1),
+                0,
+                "next_capacity({cap}) = {next} is off-grid (step {step})"
+            );
             prev = next;
         }
+        assert_eq!(LinkedSlab::<u64>::next_capacity(usize::MAX), usize::MAX);
+        assert!(LinkedSlab::<u64>::next_capacity(isize::MAX as usize) > isize::MAX as usize);
     }
 
     #[test]
@@ -415,16 +420,9 @@ mod tests {
 
     #[test]
     #[should_panic(expected = "capacity overflow")]
-    fn reserve_overflow_nonempty_panics() {
+    fn reserve_overflow_panics() {
         let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
         slab.insert(1);
-        slab.reserve(usize::MAX);
-    }
-
-    #[test]
-    #[should_panic(expected = "capacity overflow")]
-    fn reserve_overflow_empty_panics() {
-        let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
         slab.reserve(usize::MAX);
     }
 }
