@@ -82,38 +82,6 @@ enum ResidentState {
     Cold,
 }
 
-#[derive(Debug, Default)]
-struct RefCount(AtomicU16);
-
-impl RefCount {
-    #[inline]
-    fn new(v: u16) -> Self {
-        Self(v.into())
-    }
-
-    #[inline]
-    fn load(&self) -> u16 {
-        self.0.load(atomic::Ordering::Relaxed)
-    }
-
-    #[inline]
-    fn fetch_add(&self, val: u16) -> u16 {
-        self.0.fetch_add(val, atomic::Ordering::Relaxed)
-    }
-
-    #[inline]
-    fn get_mut(&mut self) -> &mut u16 {
-        self.0.get_mut()
-    }
-}
-
-impl Clone for RefCount {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self::new(self.load())
-    }
-}
-
 /// Number of times a resident item has been accessed (read) since it became resident.
 /// Incremented wherever a cache hit is recorded, unlike `referenced` which is
 /// bounded by the eviction policy. Reset whenever the slot is reused for a new key.
@@ -128,16 +96,18 @@ impl AccessCount {
         self.0.load(atomic::Ordering::Relaxed)
     }
 
-    #[cfg(feature = "stats")]
     #[inline]
     fn fetch_add(&self) {
+        #[cfg(feature = "stats")]
         self.0.fetch_add(1, atomic::Ordering::Relaxed);
     }
 
-    #[cfg(feature = "stats")]
     #[inline]
     fn inc_mut(&mut self) {
-        *self.0.get_mut() += 1;
+        #[cfg(feature = "stats")]
+        {
+            *self.0.get_mut() += 1;
+        }
     }
 }
 
@@ -151,14 +121,13 @@ impl Clone for AccessCount {
     }
 }
 
-#[derive(Clone)]
 enum Entry<Key, Val, Id, Shared = std::convert::Infallible> {
     Resident {
         hash: u64,
         key: Key,
         value: Val,
         state: ResidentState,
-        referenced: RefCount,
+        referenced: AtomicU16,
         access_count: AccessCount,
     },
     Placeholder {
@@ -168,6 +137,47 @@ enum Entry<Key, Val, Id, Shared = std::convert::Infallible> {
         shared: Option<Shared>,
     },
     Ghost(u64),
+}
+
+impl<Key: Clone, Val: Clone, Id: Clone, Shared: Clone> Clone for Entry<Key, Val, Id, Shared> {
+    fn clone(&self) -> Self {
+        match self {
+            Entry::Resident {
+                hash,
+                key,
+                value,
+                state,
+                referenced,
+                access_count,
+            } => Entry::Resident {
+                hash: *hash,
+                key: key.clone(),
+                value: value.clone(),
+                state: *state,
+                referenced: referenced.load(atomic::Ordering::Relaxed).into(),
+                access_count: access_count.clone(),
+            },
+            Entry::Placeholder {
+                key,
+                hot,
+                id,
+                shared,
+            } => Entry::Placeholder {
+                key: key.clone(),
+                hot: *hot,
+                id: id.clone(),
+                shared: shared.clone(),
+            },
+            Entry::Ghost(hash) => Entry::Ghost(*hash),
+        }
+    }
+}
+
+struct ResidentRef<'a, Key, Val> {
+    key: &'a Key,
+    value: &'a Val,
+    referenced: &'a AtomicU16,
+    access_count: &'a AccessCount,
 }
 
 const GHOST_SAMPLE_INTERVAL: u8 = 255;
@@ -281,14 +291,14 @@ macro_rules! record_miss_mut {
 macro_rules! record_hit {
     ($self: expr) => {{}};
     ($self: expr, $access_count: expr) => {{
-        let _ = $access_count;
+        $access_count.fetch_add();
     }};
 }
 #[cfg(not(feature = "stats"))]
 macro_rules! record_hit_mut {
     ($self: expr) => {{}};
     ($self: expr, $access_count: expr) => {{
-        let _ = $access_count;
+        $access_count.inc_mut();
     }};
 }
 #[cfg(not(feature = "stats"))]
@@ -661,13 +671,24 @@ impl<
             additional.saturating_add(additional.min(ghost_headroom))
         };
         self.entries.reserve(additional);
+        let entries = &self.entries;
+        let hash_builder = &self.hash_builder;
         self.map.reserve(additional, |&idx| {
-            let (entry, _) = self.entries.get(idx).unwrap();
-            match entry {
-                Entry::Resident { hash, .. } | Entry::Ghost(hash) => *hash,
-                Entry::Placeholder { key, .. } => Self::hash_static(&self.hash_builder, key),
-            }
-        })
+            Self::entry_hash(hash_builder, entries, idx)
+        });
+    }
+
+    #[inline]
+    fn entry_hash(
+        hash_builder: &B,
+        entries: &LinkedSlab<Entry<Key, Val, Id, Id::Shared>>,
+        idx: Token,
+    ) -> u64 {
+        let (entry, _) = entries.get(idx).unwrap();
+        match entry {
+            Entry::Resident { hash, .. } | Entry::Ghost(hash) => *hash,
+            Entry::Placeholder { key, .. } => Self::hash_static(hash_builder, key),
+        }
     }
 
     pub fn retain<F>(&mut self, f: F)
@@ -771,21 +792,14 @@ impl<
             .copied()
     }
 
-    pub fn contains<Q>(&self, hash: u64, key: &Q) -> bool
+    #[inline]
+    fn find_resident<Q>(&self, hash: u64, key: &Q) -> Option<(Token, ResidentRef<'_, Key, Val>)>
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        self.search_resident(hash, key).is_some()
-    }
-
-    pub fn get_key_value<Q>(&self, hash: u64, key: &Q) -> Option<(&Key, &Val)>
-    where
-        Q: Hash + Equivalent<Key> + ?Sized,
-    {
-        let Some(idx) = self.search_resident(hash, key) else {
-            record_miss!(self);
-            return None;
-        };
+        let idx = self.search_resident(hash, key)?;
+        // SAFETY: `search_resident` only returns `Some(idx)` for a live `Entry::Resident`
+        // slot, and `&self` prevents concurrent mutation before this unpack.
         let (
             Entry::Resident {
                 key,
@@ -797,16 +811,43 @@ impl<
             _,
         ) = (unsafe { self.entries.get_unchecked(idx) })
         else {
+            // SAFETY: `search_resident` verified the entry is `Entry::Resident`.
             unsafe { unreachable_unchecked() };
         };
+        Some((
+            idx,
+            ResidentRef {
+                key,
+                value,
+                referenced,
+                access_count,
+            },
+        ))
+    }
+
+    pub fn contains<Q>(&self, hash: u64, key: &Q) -> bool
+    where
+        Q: Hash + Equivalent<Key> + ?Sized,
+    {
+        self.search_resident(hash, key).is_some()
+    }
+
+    pub fn get_key_value<Q>(&self, hash: u64, key: &Q) -> Option<(&Key, &Val)>
+    where
+        Q: Hash + Equivalent<Key> + ?Sized,
+    {
+        let Some((_, r)) = self.find_resident(hash, key) else {
+            record_miss!(self);
+            return None;
+        };
         // Attempt to avoid contention on hot items, which may have their counters maxed out
-        if referenced.load() < MAX_F {
+        if r.referenced.load(atomic::Ordering::Relaxed) < MAX_F {
             // While extremely unlikely, this increment can theoretically overflow.
             // Even if that happens there's no impact correctness wise.
-            referenced.fetch_add(1);
+            r.referenced.fetch_add(1, atomic::Ordering::Relaxed);
         }
-        record_hit!(self, access_count);
-        Some((key, value))
+        record_hit!(self, r.access_count);
+        Some((r.key, r.value))
     }
 
     #[inline]
@@ -825,6 +866,8 @@ impl<
             record_miss_mut!(self);
             return None;
         };
+        // SAFETY: `search_resident` only returns `Some(idx)` for a live `Entry::Resident`
+        // slot, and `&mut self` grants exclusive access to the shard.
         let (
             Entry::Resident {
                 key,
@@ -836,6 +879,7 @@ impl<
             _,
         ) = (unsafe { self.entries.get_mut_unchecked(idx) })
         else {
+            // SAFETY: `search_resident` verified the entry is `Entry::Resident`.
             unsafe { unreachable_unchecked() };
         };
         if *referenced.get_mut() < MAX_F {
@@ -888,12 +932,7 @@ impl<
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let idx = self.search_resident(hash, key)?;
-        let (Entry::Resident { value, .. }, _) = (unsafe { self.entries.get_unchecked(idx) })
-        else {
-            unsafe { unreachable_unchecked() };
-        };
-        Some(value)
+        self.find_resident(hash, key).map(|(_, r)| r.value)
     }
 
     /// Returns per-item statistics for a resident key without affecting its hotness
@@ -903,15 +942,10 @@ impl<
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let idx = self.search_resident(hash, key)?;
-        let (Entry::Resident { access_count, .. }, _) =
-            (unsafe { self.entries.get_unchecked(idx) })
-        else {
-            unsafe { unreachable_unchecked() };
-        };
-        Some(crate::ItemStats {
-            access_count: access_count.load(),
-        })
+        self.find_resident(hash, key)
+            .map(|(_, r)| crate::ItemStats {
+                access_count: r.access_count.load(),
+            })
     }
 
     pub fn peek_mut<Q>(&mut self, hash: u64, key: &Q) -> Option<RefMut<'_, Key, Val, We, B, L, Id>>
@@ -948,12 +982,8 @@ impl<
         Q: Hash + Equivalent<Key> + ?Sized,
         F: FnOnce(&Val) -> bool,
     {
-        let idx = self.search_resident(hash, key)?;
-        let (Entry::Resident { value, .. }, _) = (unsafe { self.entries.get_unchecked(idx) })
-        else {
-            unsafe { unreachable_unchecked() };
-        };
-        if f(value) {
+        let (idx, r) = self.find_resident(hash, key)?;
+        if f(r.value) {
             self.remove_internal(hash, idx)
         } else {
             None
@@ -969,14 +999,13 @@ impl<
     }
 
     pub fn remove_next(&mut self, continuation: Option<Token>) -> Option<(Token, Key, Val)> {
-        let (token, hash) = self
-            .entries
-            .iter_from(continuation)
-            .filter_map(|(token, i)| match i {
-                Entry::Resident { hash, .. } => Some((token, *hash)),
-                Entry::Placeholder { .. } | Entry::Ghost(_) => None,
-            })
-            .next()?;
+        let (token, hash) =
+            self.entries
+                .iter_from(continuation)
+                .find_map(|(token, i)| match i {
+                    Entry::Resident { hash, .. } => Some((token, *hash)),
+                    Entry::Placeholder { .. } | Entry::Ghost(_) => None,
+                })?;
         self.remove_internal(hash, token)
             .map(|(k, v)| (token, k, v))
     }
@@ -1212,7 +1241,7 @@ impl<
                 key,
                 value,
                 state: enter_state,
-                referenced: RefCount::new(referenced),
+                referenced: referenced.into(),
                 access_count: Default::default(),
             },
         );
@@ -1286,13 +1315,10 @@ impl<
 
     #[inline]
     fn map_insert(&mut self, hash: u64, idx: Token) {
-        self.map.insert_unique(hash, idx, |&i| {
-            let (entry, _) = self.entries.get(i).unwrap();
-            match entry {
-                Entry::Resident { hash, .. } | Entry::Ghost(hash) => *hash,
-                Entry::Placeholder { key, .. } => Self::hash_static(&self.hash_builder, key),
-            }
-        });
+        let entries = &self.entries;
+        let hash_builder = &self.hash_builder;
+        self.map
+            .insert_unique(hash, idx, |&i| Self::entry_hash(hash_builder, entries, i));
     }
 
     #[inline]
@@ -1345,7 +1371,7 @@ impl<
             key,
             value,
             state: placeholder_hot,
-            referenced: RefCount::new(referenced as u16),
+            referenced: u16::from(referenced).into(),
             access_count: Default::default(),
         };
 
@@ -1963,93 +1989,86 @@ mod tests {
         let overhead = 24;
         #[cfg(not(feature = "stats"))]
         let overhead = 16;
-        assert_eq!(
-            size_of::<
-                Entry<
-                    u64,
-                    u64,
-                    std::num::NonZeroU64,
-                    crate::shim::sync::Arc<crate::sync_placeholder::Placeholder<u64>>,
-                >,
-            >() - size_of::<[u64; 2]>(),
-            overhead
-        );
-        assert_eq!(
-            size_of::<Entry<u64, u64, ()>>() - size_of::<[u64; 2]>(),
-            overhead
-        );
+        type SyncEntry = Entry<
+            u64,
+            u64,
+            std::num::NonZeroU64,
+            crate::shim::sync::Arc<crate::sync_placeholder::Placeholder<u64>>,
+        >;
+        type UnsyncEntry = Entry<u64, u64, ()>;
+        assert_eq!(size_of::<SyncEntry>() - size_of::<[u64; 2]>(), overhead);
+        assert_eq!(size_of::<UnsyncEntry>() - size_of::<[u64; 2]>(), overhead);
+        assert_eq!(size_of::<Option<SyncEntry>>(), size_of::<SyncEntry>());
+        assert_eq!(size_of::<Option<UnsyncEntry>>(), size_of::<UnsyncEntry>());
     }
 
     #[test]
     fn resident_operations_do_not_rehash() {
-        use std::collections::hash_map::DefaultHasher;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        #[derive(Clone, Default)]
-        struct CountingBuildHasher(Arc<AtomicUsize>);
-
-        impl BuildHasher for CountingBuildHasher {
-            type Hasher = DefaultHasher;
+        struct NoRehash;
+        impl BuildHasher for NoRehash {
+            type Hasher = std::collections::hash_map::DefaultHasher;
             fn build_hasher(&self) -> Self::Hasher {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                DefaultHasher::new()
+                panic!("resident operation unexpectedly rehashed key");
             }
         }
 
-        let count = Arc::new(AtomicUsize::new(0));
-        let mut shard: CacheShard<
-            u64,
-            u64,
-            crate::UnitWeighter,
-            CountingBuildHasher,
-            crate::unsync::DefaultLifecycle<u64, u64>,
-            (),
-        > = CacheShard::new(
+        let hash_for = |k: u64| k.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (k >> 32);
+        let mut shard = CacheShard::<_, _, _, _, _, ()>::new(
             DEFAULT_HOT_ALLOCATION,
             0.5,
             8,
             crate::UnitWeighter,
-            CountingBuildHasher(count.clone()),
+            NoRehash,
             crate::unsync::DefaultLifecycle::default(),
         );
 
-        // Precompute hashes externally so shard operations never call build_hasher unless rehashing.
-        let mut hashes = Vec::new();
+        // Inserts exercising cold promotions, hot evictions, cold->ghost evictions, and map growth.
         for k in 0..32u64 {
-            hashes.push(shard.hash(&k));
-        }
-        count.store(0, Ordering::Relaxed);
-
-        // Inserts causing cold promotions, hot evictions, cold->ghost evictions, and map growth.
-        for (k, &h) in hashes.iter().enumerate() {
-            let k = k as u64;
+            let h = hash_for(k);
             shard
                 .insert(&mut (), h, k, k, InsertStrategy::Insert, &mut ())
                 .unwrap();
-            // Touch every other key so both hot and cold evictions happen.
             if k.is_multiple_of(2) {
                 assert_eq!(shard.get(h, &k), Some(&k));
             }
         }
-        assert_eq!(
-            count.load(Ordering::Relaxed),
-            0,
-            "eviction and table growth must reuse cached resident hashes"
-        );
+        assert_eq!(shard.len(), 8);
+        assert!(shard.num_non_resident > 0);
 
-        // Reserve (rehash), retain, remove_token, remove_next must also reuse cached hashes.
+        // Placeholder -> resident promotion copies placeholder.hash without rehashing.
+        let placeholder_hash = hash_for(100);
+        let (loc, is_new) = shard
+            .get_or_placeholder(placeholder_hash, &100)
+            .unwrap_err();
+        assert!(is_new);
+        shard
+            .replace_placeholder(&mut (), &loc, false, 100)
+            .unwrap();
+        assert_eq!(shard.get(placeholder_hash, &100), Some(&100));
+
+        // Reserve (rehash), retain, remove_token, and remove_next all reuse cached hashes.
         shard.reserve(64);
+        let before_retain = shard.len();
         shard.retain(|k, _| !k.is_multiple_of(3));
-        let token = shard.iter_from(None).next().map(|(token, _, _)| token);
-        if let Some(token) = token {
-            assert!(shard.remove_token(token).is_some());
+        assert!(shard.len() < before_retain);
+        let token = shard.iter_from(None).next().unwrap().0;
+        assert!(shard.remove_token(token).is_some());
+        assert!(shard.remove_next(None).is_some());
+
+        // Lookup with a different hash (same top-7 H2 tag) must not call Equivalent::equivalent.
+        struct PanicEq;
+        impl Hash for PanicEq {
+            fn hash<H: std::hash::Hasher>(&self, _: &mut H) {
+                unreachable!()
+            }
         }
-        let _ = shard.remove_next(None);
-        assert_eq!(
-            count.load(Ordering::Relaxed),
-            0,
-            "reserve, retain, remove_token, and remove_next must reuse cached resident hashes"
-        );
+        impl Equivalent<u64> for PanicEq {
+            fn equivalent(&self, _: &u64) -> bool {
+                panic!("Equivalent::equivalent called despite mismatched cached u64 hash");
+            }
+        }
+        let (&live_key, _) = shard.iter().next().unwrap();
+        let colliding_h2 = hash_for(live_key) ^ 1;
+        assert_eq!(shard.get(colliding_h2, &PanicEq), None);
     }
 }
