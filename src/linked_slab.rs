@@ -30,8 +30,46 @@ impl<T> LinkedSlab<T> {
     ///
     /// This pre-allocates the backing storage so that subsequent `insert`s don't
     /// trigger a reallocation (and the associated copy) of the whole slab.
+    /// Growth follows the same tiered geometric curve as [`Self::insert`], keeping
+    /// repeated small `reserve` calls amortized O(n) while avoiding 2x overshoot
+    /// on large slabs.
     pub fn reserve(&mut self, additional: usize) {
-        self.entries.reserve(additional);
+        let Some(required) = self.entries.len().checked_add(additional) else {
+            self.entries.reserve(additional);
+            return;
+        };
+        let cap = self.entries.capacity();
+        if required <= cap {
+            return;
+        }
+        let target = required.max(Self::next_capacity(cap));
+        self.entries.reserve_exact(target - self.entries.len());
+    }
+
+    /// Computes the next capacity using tiered geometric growth:
+    /// - `< 64`: 2x (starting at 4) so tiny slabs stabilize quickly
+    /// - `64..1024`: 1.5x
+    /// - `>= 1024`: 1.25x (caps over-allocation waste at <= 25% instead of 100%)
+    #[inline]
+    fn next_capacity(cap: usize) -> usize {
+        if cap == 0 {
+            4
+        } else if cap < 64 {
+            cap.saturating_mul(2)
+        } else if cap < 1024 {
+            cap.saturating_add(cap >> 1)
+        } else {
+            cap.saturating_add(cap >> 2)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn grow_one(&mut self) {
+        let cap = self.entries.capacity();
+        let target = Self::next_capacity(cap);
+        self.entries
+            .reserve_exact(target.saturating_sub(cap).max(1));
     }
 
     /// The number of entries the slab can hold without reallocating.
@@ -105,6 +143,9 @@ impl<T> LinkedSlab<T> {
         } else {
             debug_assert_eq!(idx, self.entries.len());
             self.next_free = Token::new(token.get().wrapping_add(1)).expect("Capacity overflow");
+            if self.entries.len() == self.entries.capacity() {
+                self.grow_one();
+            }
             self.entries.push(Entry {
                 next: token,
                 prev: token,
@@ -294,6 +335,66 @@ mod tests {
             slab.entries.capacity(),
             cap,
             "slab reallocated despite reserve"
+        );
+    }
+
+    #[test]
+    fn tiered_growth_bounds_overshoot() {
+        let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
+        let mut prev_cap = 0;
+        let mut reallocs = 0;
+        for i in 0..5_000u64 {
+            slab.insert(i);
+            let cap = slab.entries.capacity();
+            if cap != prev_cap {
+                reallocs += 1;
+                if prev_cap >= 1024 {
+                    assert!(
+                        cap <= prev_cap + (prev_cap >> 2) + 16,
+                        "expected ~1.25x growth from {prev_cap}, got {cap}"
+                    );
+                } else if prev_cap >= 64 {
+                    assert!(
+                        cap <= prev_cap + (prev_cap >> 1) + 16,
+                        "expected ~1.5x growth from {prev_cap}, got {cap}"
+                    );
+                }
+                prev_cap = cap;
+            }
+        }
+        // Overshoot at 5,000 items stays well below 2x doubling (which allocates 8,192).
+        assert!(
+            slab.entries.capacity() <= 6_500,
+            "unexpectedly large capacity {}",
+            slab.entries.capacity()
+        );
+        // Geometric growth keeps total reallocations small (O(log n)).
+        assert!(reallocs <= 25, "too many reallocations: {reallocs}");
+        slab.validate();
+    }
+
+    #[test]
+    fn repeated_small_reserve_stays_geometric() {
+        let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
+        let mut prev_cap = 0;
+        let mut reallocs = 0;
+        for i in 0..4_096u64 {
+            slab.reserve(1);
+            slab.insert(i);
+            let cap = slab.entries.capacity();
+            if cap != prev_cap {
+                reallocs += 1;
+                prev_cap = cap;
+            }
+        }
+        assert!(
+            reallocs <= 25,
+            "repeated reserve(1) degraded to non-geometric growth: {reallocs} reallocs"
+        );
+        assert!(
+            slab.entries.capacity() <= 5_200,
+            "reserve(1) overshot expected 1.25x bound: {}",
+            slab.entries.capacity()
         );
     }
 }
