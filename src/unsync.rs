@@ -640,6 +640,9 @@ mod tests {
     #[test]
     fn reserve_ignores_ghost_filter() {
         let mut cache = Cache::new(12);
+        // Pre-eviction reserve must not allocate ghost buckets.
+        cache.reserve(12);
+        assert_eq!(cache.memory_used().ghosts, 0);
         for key in 0..17 {
             cache.insert(key, key);
         }

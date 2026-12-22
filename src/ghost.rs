@@ -35,12 +35,12 @@ impl Bucket {
 
     #[inline(always)]
     fn head(&self) -> usize {
-        ((self.words[15] & 0xff) >> 1) as usize
+        ((self.words[15] >> 1) & 0xf) as usize
     }
 
     #[inline(always)]
     fn len(&self) -> usize {
-        ((self.words[15] >> 8) & 0xff) as usize
+        ((self.words[15] >> 8) & 0xf) as usize
     }
 
     #[inline(always)]
@@ -111,30 +111,43 @@ impl Bucket {
     }
 
     /// Merges two sibling buckets during a 2x shrink, retaining up to 15 of the
-    /// newest entries interleaved from oldest to newest.
+    /// newest distinct entries interleaved from oldest to newest.
     fn merge(a: &Self, b: &Self) -> Self {
         let len_a = a.len();
         let len_b = b.len();
-        let (keep_a, keep_b) = if len_a + len_b <= SLOTS_PER_BUCKET {
-            (len_a, len_b)
-        } else {
-            let half = SLOTS_PER_BUCKET.div_ceil(2);
-            let ka = len_a.min(half);
-            let kb = len_b.min(SLOTS_PER_BUCKET - ka);
-            (SLOTS_PER_BUCKET - kb, kb)
-        };
+        let mut kept = [0u32; SLOTS_PER_BUCKET];
+        let mut count = 0usize;
+        let mut oa = 0usize;
+        let mut ob = 0usize;
+        // Walk newest-to-oldest, alternating between siblings so neither half
+        // starves the other, and skip duplicate fingerprints left over from a
+        // prior grow -> shrink before sibling copies aged out.
+        while count < SLOTS_PER_BUCKET && (oa < len_a || ob < len_b) {
+            let take_a = if oa >= len_a {
+                false
+            } else if ob >= len_b {
+                true
+            } else {
+                oa <= ob
+            };
+            let fp = if take_a {
+                let fp = a.nth_from_newest(oa);
+                oa += 1;
+                fp
+            } else {
+                let fp = b.nth_from_newest(ob);
+                ob += 1;
+                fp
+            };
+            if !kept[..count].contains(&fp) {
+                kept[count] = fp;
+                count += 1;
+            }
+        }
 
         let mut out = Self::ZERO;
-        let mut ia = 0;
-        let mut ib = 0;
-        while ia < keep_a || ib < keep_b {
-            if keep_a - ia >= keep_b - ib {
-                out.insert(a.nth_from_newest(keep_a - 1 - ia));
-                ia += 1;
-            } else {
-                out.insert(b.nth_from_newest(keep_b - 1 - ib));
-                ib += 1;
-            }
+        for &fp in kept[..count].iter().rev() {
+            out.insert(fp);
         }
         out
     }
@@ -178,7 +191,10 @@ impl Bucket {
 /// Power-of-two bucket counts allow `& mask` indexing and history-preserving
 /// resizes without storing full 64-bit hashes: growing replicates each bucket
 /// into its two child buckets (zero false negatives; the duplicate half ages
-/// out by FIFO), and shrinking merges sibling buckets keeping the newest entries.
+/// out by FIFO), and shrinking merges sibling buckets keeping the newest
+/// distinct entries. If a ghost is taken after a grow and a shrink occurs
+/// before its sibling copy ages out, the stale copy can reappear as a
+/// probabilistic admission hint.
 #[derive(Clone)]
 pub struct GhostFilter {
     buckets: Box<[Bucket]>,
@@ -250,16 +266,22 @@ impl GhostFilter {
             }
             self.buckets = next;
         } else {
+            // Merge sibling halves in place until one halving step remains,
+            // avoiding log2(current / desired) intermediate allocations.
             let mut cur = mem::take(&mut self.buckets);
-            while cur.len() > desired {
-                let half = cur.len() >> 1;
-                let mut next = vec![Bucket::ZERO; half].into_boxed_slice();
+            let mut cur_len = cur.len();
+            while cur_len > desired * 2 {
+                let half = cur_len >> 1;
                 for i in 0..half {
-                    next[i] = Bucket::merge(&cur[i], &cur[i + half]);
+                    cur[i] = Bucket::merge(&cur[i], &cur[i + half]);
                 }
-                cur = next;
+                cur_len = half;
             }
-            self.buckets = cur;
+            let mut next = vec![Bucket::ZERO; desired].into_boxed_slice();
+            for i in 0..desired {
+                next[i] = Bucket::merge(&cur[i], &cur[i + desired]);
+            }
+            self.buckets = next;
         }
     }
 
@@ -423,6 +445,58 @@ mod tests {
             "expected most recent ghosts to survive shrink, got {recent_hits}/10"
         );
         filter.validate();
+    }
+
+    #[test]
+    fn bucket_merge_dedup_and_asymmetric() {
+        // Grow -> shrink deduplicates identical sibling copies without losing entries.
+        let mut full = Bucket::ZERO;
+        for i in 0..15u64 {
+            full.insert(fingerprint(hash_key(i)));
+        }
+        let merged = Bucket::merge(&full, &full);
+        merged.validate();
+        assert_eq!(merged.len(), 15);
+        let mut check = merged;
+        for i in 0..15u64 {
+            let fp = fingerprint(hash_key(i));
+            assert!(check.take(fp), "missing deduplicated entry {i}");
+            assert!(!check.take(fp), "duplicate entry {i} survived merge");
+        }
+        assert_eq!(check.len(), 0);
+
+        // Non-overflow merge keeps all entries from both sides.
+        let mut a = Bucket::ZERO;
+        let mut b = Bucket::ZERO;
+        for i in 0..6u64 {
+            a.insert(fingerprint(hash_key(100 + i)));
+        }
+        for i in 0..5u64 {
+            b.insert(fingerprint(hash_key(200 + i)));
+        }
+        let mut both = Bucket::merge(&a, &b);
+        both.validate();
+        assert_eq!(both.len(), 11);
+        for i in 0..6u64 {
+            assert!(both.take(fingerprint(hash_key(100 + i))));
+        }
+        for i in 0..5u64 {
+            assert!(both.take(fingerprint(hash_key(200 + i))));
+        }
+
+        // Asymmetric overflow (15 + 2) keeps both entries from small half + 13 newest from full half.
+        let mut small = Bucket::ZERO;
+        small.insert(fingerprint(hash_key(300)));
+        small.insert(fingerprint(hash_key(301)));
+        for mut asym in [Bucket::merge(&full, &small), Bucket::merge(&small, &full)] {
+            asym.validate();
+            assert_eq!(asym.len(), 15);
+            assert!(asym.take(fingerprint(hash_key(300))));
+            assert!(asym.take(fingerprint(hash_key(301))));
+            for i in 2..15u64 {
+                assert!(asym.take(fingerprint(hash_key(i))));
+            }
+        }
     }
 
     #[test]

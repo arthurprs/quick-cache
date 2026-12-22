@@ -34,12 +34,6 @@ impl<T> LinkedSlab<T> {
         self.entries.reserve(additional);
     }
 
-    /// The number of entries the slab can hold without reallocating.
-    #[cfg(test)]
-    pub fn capacity(&self) -> usize {
-        self.entries.capacity()
-    }
-
     #[cfg(fuzzing)]
     pub fn len(&self) -> usize {
         self.entries.iter().filter(|e| e.item.is_some()).count()
@@ -157,11 +151,21 @@ impl<T> LinkedSlab<T> {
     }
 
     /// Replaces a live slot's item in place without changing its ring links.
+    ///
+    /// Aborts if `f` unwinds so the vacated slot can never remain linked with `item == None`.
     #[inline]
-    pub fn replace_item<R>(&mut self, index: Token, f: impl FnOnce(T) -> (T, R)) -> R {
+    pub(crate) fn replace_item<R>(&mut self, index: Token, f: impl FnOnce(T) -> (T, R)) -> R {
+        struct AbortOnUnwind;
+        impl Drop for AbortOnUnwind {
+            fn drop(&mut self) {
+                std::process::abort();
+            }
+        }
         let entry = &mut self.entries[(index.get() - 1) as usize];
         let old = entry.item.take().unwrap();
+        let guard = AbortOnUnwind;
         let (new, result) = f(old);
+        std::mem::forget(guard);
         entry.item = Some(new);
         result
     }

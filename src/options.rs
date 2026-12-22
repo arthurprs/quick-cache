@@ -108,13 +108,14 @@ impl OptionsBuilder {
         self
     }
 
-    /// The cache tracks recently seen non-resident keys as ghost entries, which
-    /// store only the key's hash. When an insertion matches a ghost entry,
-    /// the cache admits the item as "hot".
+    /// The cache tracks recently seen non-resident keys in a compact set-associative
+    /// ghost filter storing 31-bit key fingerprints in 15-slot buckets (power-of-two
+    /// bucket counts). When an insertion matches a ghost fingerprint, the cache admits
+    /// the item as "hot".
     ///
     /// The percentage applies to the resident count. The cache samples on the first ghost
-    /// addition, every 255 ghost additions after that, and on capacity changes.
-    /// Set to `0.0` to disable ghost history.
+    /// addition, every 255 ghost additions after that, and on capacity changes once ghost
+    /// history is active. Set to `0.0` to disable ghost history.
     ///
     /// Defaults to: `0.5` (50%).
     #[inline]
