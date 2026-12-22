@@ -156,6 +156,16 @@ impl<T> LinkedSlab<T> {
         }
     }
 
+    /// Replaces a live slot's item in place without changing its ring links.
+    #[inline]
+    pub fn replace_item<R>(&mut self, index: Token, f: impl FnOnce(T) -> (T, R)) -> R {
+        let entry = &mut self.entries[(index.get() - 1) as usize];
+        let old = entry.item.take().unwrap();
+        let (new, result) = f(old);
+        entry.item = Some(new);
+        result
+    }
+
     /// Links an entry before `target_head`. Returns the item next to the linked item,
     /// which is either the item itself or `target_head`.
     ///

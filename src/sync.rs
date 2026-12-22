@@ -288,7 +288,7 @@ impl<
         self.shards.get(shard_idx).map(|s| (s, hash))
     }
 
-    /// Reserves space for `additional` items. The cache may reserve extra slots for ghost history.
+    /// Reserves space for `additional` items.
     pub fn reserve(&self, additional: usize) {
         let additional_per_shard =
             additional.saturating_add(self.shards.len() - 1) / self.shards.len();
@@ -904,11 +904,16 @@ impl<
     /// It should be noted that if cache key or value is some type like `Vec<T>`,
     /// the memory allocated in the heap will not be counted.
     pub fn memory_used(&self) -> MemoryUsed {
-        let mut total = MemoryUsed { entries: 0, map: 0 };
+        let mut total = MemoryUsed {
+            entries: 0,
+            map: 0,
+            ghosts: 0,
+        };
         self.shards.iter().for_each(|shard| {
             let shard_memory = shard.read().memory_used();
             total.entries += shard_memory.entries;
             total.map += shard_memory.map;
+            total.ghosts += shard_memory.ghosts;
         });
         total
     }

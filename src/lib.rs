@@ -46,18 +46,20 @@
 //!
 //! # Approximate memory usage
 //!
-//! The memory overhead per entry is `29` bytes.
+//! The memory overhead per resident entry is `29` bytes (16 bytes inside the entry slab plus
+//! 8 bytes of slab links and ~5 bytes in the hash table). Ghost entries are stored separately
+//! in a compact fingerprint filter using ~`4.27` bytes per ghost slot (~`2.1` bytes per resident
+//! at the default `0.5` ghost allocation).
 //!
 //! The memory usage of the cache data structures can be estimated as:
-//! `(size_of::<K>() + size_of::<V>() + 29) * (length * 1.5).next_power_of_two()`
+//! `(size_of::<K>() + size_of::<V>() + 29) * length.next_power_of_two() + (length * G * 4.27)`
 //!
 //! Actual memory usage may vary depending on the cache options and the key and value types, which can have external
 //! allocations (e.g. `String`, `Vec`, etc.). The above formula only accounts for the cache's data structures.
 //!
-//! The `1.5` value in the formula above results from `1 + G`, where `G` is the configured ghost allocation specified
-//! in [`OptionsBuilder::ghost_allocation`], which is `0.5` by default.
-//! The estimate assumes the ghost limit reflects the current resident count. A cache without
-//! an item capacity estimate samples resident counts periodically as it adds ghosts.
+//! `G` is the configured ghost allocation specified in [`OptionsBuilder::ghost_allocation`],
+//! which is `0.5` by default. Ghost buckets are allocated lazily on the first eviction and
+//! sampled periodically as resident counts change.
 //!
 //! # Hasher
 //!
@@ -113,6 +115,7 @@
 #[cfg(all(feature = "parking_lot", feature = "sharded-lock"))]
 compile_error!("features `parking_lot` and `sharded-lock` are mutually exclusive");
 
+mod ghost;
 #[cfg(not(fuzzing))]
 mod linked_slab;
 #[cfg(fuzzing)]
@@ -315,11 +318,12 @@ pub trait Lifecycle<Key, Val> {
 pub struct MemoryUsed {
     pub entries: usize,
     pub map: usize,
+    pub ghosts: usize,
 }
 
 impl MemoryUsed {
     pub fn total(&self) -> usize {
-        self.entries + self.map
+        self.entries + self.map + self.ghosts
     }
 }
 

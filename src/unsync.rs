@@ -122,7 +122,7 @@ impl<Key: Eq + Hash, Val, We: Weighter<Key, Val>, B: BuildHasher, L: Lifecycle<K
         self.shard.hits()
     }
 
-    /// Reserves space for `additional` items. The cache may reserve extra slots for ghost history.
+    /// Reserves space for `additional` items.
     pub fn reserve(&mut self, additional: usize) {
         self.shard.reserve(additional);
     }
@@ -638,13 +638,15 @@ mod tests {
     }
 
     #[test]
-    fn reserve_counts_existing_ghosts() {
+    fn reserve_ignores_ghost_filter() {
         let mut cache = Cache::new(12);
         for key in 0..17 {
             cache.insert(key, key);
         }
+        assert!(cache.memory_used().ghosts > 0);
         let map_bytes = cache.memory_used().map;
-        cache.reserve(7);
+        // Map holds 12 residents (capacity 14); reserving 2 more fits without reallocating.
+        cache.reserve(2);
         assert_eq!(cache.memory_used().map, map_bytes);
     }
 
