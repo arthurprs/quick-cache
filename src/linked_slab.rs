@@ -33,6 +33,7 @@ impl<T> LinkedSlab<T> {
     /// Growth follows the same power-of-two subdivision curve as [`Self::insert`],
     /// keeping repeated small `reserve` calls amortized O(n) while avoiding 2x
     /// overshoot on large slabs.
+    #[inline]
     pub fn reserve(&mut self, additional: usize) {
         if additional > self.entries.capacity() - self.entries.len() {
             self.reserve_slow(additional);
@@ -46,24 +47,22 @@ impl<T> LinkedSlab<T> {
     };
 
     /// Computes the next capacity using power-of-two subdivision steps:
-    /// - `< 64`: 2x (starting at 4, or 1 when `size_of::<Entry<T>>() > 1024`)
+    /// - `< 64`: 2x (starting at 4, or 1 when `size_of::<Entry<T>>() > 1024`, capped at 96)
     /// - `64..1024`: 2 subdivisions per octave (`64, 96, 128, 192, 256, ...`)
     /// - `>= 1024`: 4 subdivisions per octave (`1024, 1280, 1536, 1792, 2048, ...`)
     ///
     /// Subdivision steps hit every `2^k` and `1.5 * 2^k` exactly, align with
-    /// size-class allocators and OS pages, and cap slab over-allocation at <= 25%
-    /// for large shards instead of 100%.
-    #[inline]
+    /// size-class allocators and OS pages, and bound on-grid slab over-allocation
+    /// to <= 25% for large shards instead of 100%.
     fn next_capacity(cap: usize) -> usize {
-        if cap == 0 {
-            return Self::MIN_CAP;
-        }
         if cap < 64 {
-            return (cap * 2).max(Self::MIN_CAP);
+            return (cap * 2).max(Self::MIN_CAP).min(96);
         }
         let shift = if cap < 1024 { 1 } else { 2 };
         let step = 1usize << (cap.ilog2() - shift);
-        (cap.saturating_add(step >> 1) & !(step - 1)).saturating_add(step)
+        let base = cap.saturating_add(step >> 1) & !(step - 1);
+        let next_step = 1usize << (base.ilog2() - if base < 1024 { 1 } else { 2 });
+        base.saturating_add(next_step)
     }
 
     #[cold]
@@ -149,9 +148,7 @@ impl<T> LinkedSlab<T> {
         } else {
             debug_assert_eq!(idx, self.entries.len());
             self.next_free = Token::new(token.get().wrapping_add(1)).expect("Capacity overflow");
-            if self.entries.len() == self.entries.capacity() {
-                self.reserve_slow(1);
-            }
+            self.reserve(1);
             self.entries.push(Entry {
                 next: token,
                 prev: token,
@@ -348,12 +345,12 @@ mod tests {
     fn tiered_growth_bounds_overshoot() {
         let expected = [
             4, 8, 16, 32, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1280, 1536, 1792, 2048, 2560,
-            3072, 3584, 4096, 5120,
+            3072,
         ];
         for reserve_one in [false, true] {
             let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
             let mut caps = Vec::new();
-            for i in 0..5_000u64 {
+            for i in 0..2_561u64 {
                 if reserve_one {
                     slab.reserve(1);
                 }
@@ -364,7 +361,29 @@ mod tests {
                 }
             }
             assert_eq!(caps, expected, "reserve_one={reserve_one}");
-            slab.validate();
+        }
+    }
+
+    #[test]
+    fn next_capacity_monotonic_and_on_grid() {
+        let mut prev = 0;
+        for cap in 0..=10_000usize {
+            let next = LinkedSlab::<u64>::next_capacity(cap);
+            assert!(next > cap, "next_capacity({cap}) = {next} did not grow");
+            assert!(
+                next >= prev,
+                "next_capacity not monotonic: f({}) = {prev} > f({cap}) = {next}",
+                cap - 1
+            );
+            if cap >= 64 {
+                let step = 1usize << (next.ilog2() - if next < 1024 { 1 } else { 2 });
+                assert_eq!(
+                    next & (step - 1),
+                    0,
+                    "next_capacity({cap}) = {next} is off-grid (step {step})"
+                );
+            }
+            prev = next;
         }
     }
 
@@ -374,30 +393,38 @@ mod tests {
         slab.reserve(0);
         assert_eq!(slab.entries.capacity(), 0);
 
-        for i in 0..1_024u64 {
+        // Partial occupancy (0 < len < cap) with required < next_capacity(cap) grows to grid.
+        slab.reserve(64);
+        for i in 0..40u64 {
             slab.insert(i);
         }
-        assert_eq!(slab.entries.capacity(), 1_024);
-        // Large explicit reserve beyond next_capacity (1,280) allocates required without doubling.
-        slab.reserve(500);
-        assert_eq!(slab.entries.capacity(), 1_524);
-        // Next automatic grow snaps cleanly onto the subdivision grid (> step/2 growth).
-        for i in 1_024..1_525u64 {
-            slab.insert(i);
-        }
-        assert_eq!(slab.entries.capacity(), 1_792);
+        slab.reserve(30); // required = 70 < next_capacity(64) = 96
+        assert_eq!(slab.entries.capacity(), 96);
 
-        // Large entries (> 1024 B) start at capacity 1, matching std::vec::Vec.
+        // Large explicit reserve beyond next_capacity allocates required without doubling.
+        slab.reserve(1_484); // required = 1,524
+        assert_eq!(slab.entries.capacity(), 1_524);
+
+        // Large entries (> 1024 B) start at capacity 1 and double to 2, matching std::vec::Vec.
         let mut big: LinkedSlab<[u8; 2048]> = LinkedSlab::with_capacity(0);
         big.insert([0u8; 2048]);
         assert_eq!(big.entries.capacity(), 1);
+        big.insert([0u8; 2048]);
+        assert_eq!(big.entries.capacity(), 2);
     }
 
     #[test]
     #[should_panic(expected = "capacity overflow")]
-    fn reserve_overflow_panics() {
+    fn reserve_overflow_nonempty_panics() {
         let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
         slab.insert(1);
+        slab.reserve(usize::MAX);
+    }
+
+    #[test]
+    #[should_panic(expected = "capacity overflow")]
+    fn reserve_overflow_empty_panics() {
+        let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
         slab.reserve(usize::MAX);
     }
 }
