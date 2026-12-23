@@ -41,15 +41,23 @@ impl<T> LinkedSlab<T> {
     #[inline(never)]
     fn reserve_slow(&mut self, additional: usize) {
         let cap = self.entries.capacity();
-        // Grow by 2x for small slabs, then in 25% power-of-two steps to bound over-allocation.
-        let next = if cap < 64 {
-            (cap * 2).max(4)
+        // Match Vec's initial capacity for large elements so small slabs don't over-allocate 4x.
+        let min_cap = if std::mem::size_of::<Entry<T>>() > 1024 {
+            1
         } else {
-            let step = 1usize << (cap.ilog2() - 2);
-            cap.saturating_add(step) & !(step - 1)
+            4
+        };
+        // Grow by at least 12.5% (+1), then snap up to a power-of-two quarter-step
+        // (4/5/6/7 * 2^k above 64) to match allocator size classes and avoid tiny reallocs.
+        let min = cap.saturating_add(cap / 8 + 1).max(min_cap);
+        let next = if min < 64 {
+            min.next_power_of_two()
+        } else {
+            let step = 1 << (min.ilog2() - 2);
+            min.checked_next_multiple_of(step).unwrap_or(usize::MAX)
         };
         self.entries
-            .reserve_exact(additional.max(next.saturating_sub(self.entries.len())));
+            .reserve_exact(additional.max(next - self.entries.len()));
     }
 
     /// The number of entries the slab can hold without reallocating.
@@ -329,9 +337,7 @@ mod tests {
                 slab.insert(i);
                 let cap = slab.entries.capacity();
                 if cap != prev_cap {
-                    if prev_cap >= 64 {
-                        assert!(cap <= prev_cap + prev_cap / 4);
-                    }
+                    assert!(prev_cap < 64 || cap <= prev_cap + prev_cap / 4);
                     prev_cap = cap;
                     reallocs += 1;
                 }
@@ -339,6 +345,35 @@ mod tests {
             assert_eq!(slab.entries.capacity(), 3_072);
             assert!(reallocs <= 30, "expected geometric growth, got {reallocs}");
         }
+    }
+
+    #[test]
+    fn reserve_edge_cases() {
+        let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
+        slab.reserve(0);
+        assert_eq!(slab.entries.capacity(), 0);
+
+        // Partial occupancy (0 < len < cap) grows to the next grid step (80), not just len + additional.
+        slab.reserve(64);
+        for i in 0..40u64 {
+            slab.insert(i);
+        }
+        slab.reserve(30);
+        assert_eq!(slab.entries.capacity(), 80);
+
+        // Off-grid capacities grow by >= 12.5% instead of doing a 1-slot realloc.
+        for (init, expected_next) in [(63, 80), (1_023, 1_280)] {
+            let mut s: LinkedSlab<u64> = LinkedSlab::with_capacity(init);
+            for i in 0..=init as u64 {
+                s.insert(i);
+            }
+            assert_eq!(s.entries.capacity(), expected_next);
+        }
+
+        // Large entries (> 1024 B) start at capacity 1, matching std::vec::Vec.
+        let mut big: LinkedSlab<[u8; 2048]> = LinkedSlab::with_capacity(0);
+        big.insert([0u8; 2048]);
+        assert_eq!(big.entries.capacity(), 1);
     }
 
     #[test]
