@@ -41,15 +41,9 @@ impl<T> LinkedSlab<T> {
     #[inline(never)]
     fn reserve_slow(&mut self, additional: usize) {
         let cap = self.entries.capacity();
-        // Match Vec's initial capacity for large elements so small slabs don't over-allocate 4x.
-        let min_cap = if std::mem::size_of::<Entry<T>>() > 1024 {
-            1
-        } else {
-            4
-        };
         // Grow by at least 12.5% (+1), then snap up to a power-of-two quarter-step
         // (4/5/6/7 * 2^k above 64) to match allocator size classes and avoid tiny reallocs.
-        let min = cap.saturating_add(cap / 8 + 1).max(min_cap);
+        let min = cap.saturating_add(cap / 8 + 1).max(4);
         let next = if min < 64 {
             min.next_power_of_two()
         } else {
@@ -369,11 +363,6 @@ mod tests {
             }
             assert_eq!(s.entries.capacity(), expected_next);
         }
-
-        // Large entries (> 1024 B) start at capacity 1, matching std::vec::Vec.
-        let mut big: LinkedSlab<[u8; 2048]> = LinkedSlab::with_capacity(0);
-        big.insert([0u8; 2048]);
-        assert_eq!(big.entries.capacity(), 1);
     }
 
     #[test]
