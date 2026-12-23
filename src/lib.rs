@@ -46,14 +46,10 @@
 //!
 //! # Approximate memory usage
 //!
-//! The memory overhead per entry is `21` bytes (`16` bytes in the entry slab plus `~5` bytes in
-//! the hash table).
+//! The memory overhead per entry is `21` bytes.
 //!
-//! The entry slab grows in power-of-two subdivision steps (up to 1.25x at or above 1,024 entries
-//! per shard; up to 1.5x between 64 and 1,024 entries; 2x below 64), while the hash table grows
-//! by powers of two. For large shards (`>= 1,024` entries/shard), upper-bound data-structure
-//! memory is approximately:
-//! `(size_of::<K>() + size_of::<V>() + 16) * (length * 1.5) * 1.25 + 5 * (length * 1.5).next_power_of_two()`
+//! The memory usage of the cache data structures can be estimated as:
+//! `(size_of::<K>() + size_of::<V>() + 21) * (length * 1.5).next_power_of_two()`
 //!
 //! Actual memory usage may vary depending on the cache options and the key and value types, which can have external
 //! allocations (e.g. `String`, `Vec`, etc.). The above formula only accounts for the cache's data structures.
