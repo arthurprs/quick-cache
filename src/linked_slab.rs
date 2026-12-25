@@ -30,8 +30,28 @@ impl<T> LinkedSlab<T> {
     ///
     /// This pre-allocates the backing storage so that subsequent `insert`s don't
     /// trigger a reallocation (and the associated copy) of the whole slab.
+    #[inline]
     pub fn reserve(&mut self, additional: usize) {
-        self.entries.reserve(additional);
+        if additional > self.entries.capacity() - self.entries.len() {
+            self.reserve_slow(additional);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn reserve_slow(&mut self, additional: usize) {
+        let cap = self.entries.capacity();
+        // Grow by at least 12.5% (+1), then snap up to a power-of-two quarter-step
+        // (4/5/6/7 * 2^k above 64) to match allocator size classes and avoid tiny reallocs.
+        let min = cap.saturating_add(cap / 8 + 1).max(4);
+        let next = if min < 64 {
+            min.next_power_of_two()
+        } else {
+            let step = 1 << (min.ilog2() - 2);
+            min.checked_next_multiple_of(step).unwrap_or(usize::MAX)
+        };
+        self.entries
+            .reserve_exact(additional.max(next - self.entries.len()));
     }
 
     #[cfg(fuzzing)]
@@ -99,6 +119,7 @@ impl<T> LinkedSlab<T> {
         } else {
             debug_assert_eq!(idx, self.entries.len());
             self.next_free = Token::new(token.get().wrapping_add(1)).expect("Capacity overflow");
+            self.reserve(1);
             self.entries.push(Entry {
                 next: token,
                 prev: token,
@@ -309,5 +330,60 @@ mod tests {
             cap,
             "slab reallocated despite reserve"
         );
+    }
+
+    #[test]
+    fn growth_bounds_overshoot() {
+        for reserve_one in [false, true] {
+            let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
+            let mut prev_cap = 0;
+            let mut reallocs = 0;
+            for i in 0..2_561u64 {
+                if reserve_one {
+                    slab.reserve(1);
+                }
+                slab.insert(i);
+                let cap = slab.entries.capacity();
+                if cap != prev_cap {
+                    assert!(prev_cap < 64 || cap <= prev_cap + prev_cap / 4);
+                    prev_cap = cap;
+                    reallocs += 1;
+                }
+            }
+            assert_eq!(slab.entries.capacity(), 3_072);
+            assert!(reallocs <= 30, "expected geometric growth, got {reallocs}");
+        }
+    }
+
+    #[test]
+    fn reserve_edge_cases() {
+        let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
+        slab.reserve(0);
+        assert_eq!(slab.entries.capacity(), 0);
+
+        // Partial occupancy (0 < len < cap) grows to the next grid step (80), not just len + additional.
+        slab.reserve(64);
+        for i in 0..40u64 {
+            slab.insert(i);
+        }
+        slab.reserve(30);
+        assert_eq!(slab.entries.capacity(), 80);
+
+        // Off-grid capacities grow by >= 12.5% instead of doing a 1-slot realloc.
+        for (init, expected_next) in [(63, 80), (1_023, 1_280)] {
+            let mut s: LinkedSlab<u64> = LinkedSlab::with_capacity(init);
+            for i in 0..=init as u64 {
+                s.insert(i);
+            }
+            assert_eq!(s.entries.capacity(), expected_next);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "capacity overflow")]
+    fn reserve_overflow_panics() {
+        let mut slab: LinkedSlab<u64> = LinkedSlab::with_capacity(0);
+        slab.insert(1);
+        slab.reserve(usize::MAX);
     }
 }
