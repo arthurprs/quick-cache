@@ -1,6 +1,7 @@
 use std::mem;
 
-const SLOTS_PER_BUCKET: usize = 15;
+const WORDS_PER_BUCKET: usize = 16;
+const SLOTS_PER_BUCKET: usize = WORDS_PER_BUCKET - 1;
 
 /// Derives an odd 31-bit fingerprint from a 64-bit key hash.
 ///
@@ -24,40 +25,42 @@ fn fingerprint(hash: u64) -> u32 {
 #[repr(C, align(64))]
 #[derive(Clone, Copy)]
 struct Bucket {
-    words: [u32; 16],
+    words: [u32; WORDS_PER_BUCKET],
 }
 
 const _: () = assert!(mem::size_of::<Bucket>() == 64);
 const _: () = assert!(mem::align_of::<Bucket>() == 64);
 
 impl Bucket {
-    const ZERO: Self = Self { words: [0; 16] };
+    const ZERO: Self = Self {
+        words: [0; WORDS_PER_BUCKET],
+    };
 
     #[inline(always)]
     fn head(&self) -> usize {
-        ((self.words[15] >> 1) & 0xf) as usize
+        ((self.words[SLOTS_PER_BUCKET] >> 1) as usize) % WORDS_PER_BUCKET
     }
 
     #[inline(always)]
     fn len(&self) -> usize {
-        ((self.words[15] >> 8) & 0xf) as usize
+        ((self.words[SLOTS_PER_BUCKET] >> 8) as usize) % WORDS_PER_BUCKET
     }
 
     #[inline(always)]
     fn set_meta(&mut self, head: usize, len: usize) {
         debug_assert!(head < SLOTS_PER_BUCKET && len <= SLOTS_PER_BUCKET);
-        self.words[15] = ((head as u32) << 1) | ((len as u32) << 8);
+        self.words[SLOTS_PER_BUCKET] = ((head as u32) << 1) | ((len as u32) << 8);
     }
 
     #[inline(always)]
     fn tail(head: usize, len: usize) -> usize {
-        // `head < 15` and `len <= 15` keep the result in `0..15`; masking `& 0xf`
-        // lets LLVM prove `< 16` without a runtime branch or bounds check.
+        // `head < 15` and `len <= 15` keep the result in `0..15`; `% WORDS_PER_BUCKET`
+        // lowers to a mask and lets LLVM prove `< 16` without a runtime bounds check.
         (if head >= len {
             head - len
         } else {
             head + SLOTS_PER_BUCKET - len
-        }) & 0xf
+        }) % WORDS_PER_BUCKET
     }
 
     #[inline(always)]
@@ -66,11 +69,7 @@ impl Bucket {
         let head = self.head();
         let len = self.len();
         self.words[head] = fp;
-        let next_head = if head + 1 == SLOTS_PER_BUCKET {
-            0
-        } else {
-            head + 1
-        };
+        let next_head = (head + 1) % SLOTS_PER_BUCKET;
         let next_len = (len + 1).min(SLOTS_PER_BUCKET);
         self.set_meta(next_head, next_len);
     }
@@ -87,7 +86,7 @@ impl Bucket {
         if mask == 0 {
             return false;
         }
-        let idx = (mask.trailing_zeros() as usize) & 0xf;
+        let idx = (mask.trailing_zeros() as usize) % WORDS_PER_BUCKET;
         let head = self.head();
         let len = self.len();
         let tail = Self::tail(head, len);
@@ -143,7 +142,7 @@ impl Bucket {
 
     #[cfg(any(fuzzing, test))]
     fn validate(&self) {
-        let meta = self.words[15];
+        let meta = self.words[SLOTS_PER_BUCKET];
         let head = self.head();
         let len = self.len();
         assert_eq!(
