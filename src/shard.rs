@@ -7,6 +7,7 @@ use std::{
 use hashbrown::HashTable;
 
 use crate::{
+    ghost::GhostFilter,
     linked_slab::{LinkedSlab, Token},
     options::DEFAULT_HOT_ALLOCATION,
     shim::sync::atomic::{self, AtomicU16},
@@ -136,7 +137,6 @@ enum Entry<Key, Val, Id, Shared = std::convert::Infallible> {
         id: Id,
         shared: Option<Shared>,
     },
-    Ghost(u64),
 }
 
 impl<Key: Clone, Val: Clone, Id: Clone, Shared: Clone> Clone for Entry<Key, Val, Id, Shared> {
@@ -168,7 +168,6 @@ impl<Key: Clone, Val: Clone, Id: Clone, Shared: Clone> Clone for Entry<Key, Val,
                 id: id.clone(),
                 shared: shared.clone(),
             },
-            Entry::Ghost(hash) => Entry::Ghost(*hash),
         }
     }
 }
@@ -191,8 +190,10 @@ pub struct CacheShard<Key, Val, We, B, L, Id: PlaceholderId<Val>> {
     /// Map to an entry in the `entries` slab.
     /// Note that the actual key/value/hash are not stored in the map but in the slab.
     map: HashTable<Token>,
-    /// Slab holding entries
+    /// Slab holding resident and placeholder entries.
     entries: LinkedSlab<Entry<Key, Val, Id, Id::Shared>>,
+    /// Compact fingerprint filter tracking recently evicted cold keys.
+    ghosts: GhostFilter,
     pub(crate) placeholder_context: Id::Context,
     /// Head of cold list, containing Cold entries.
     /// Only contains entries of kind `Resident`.
@@ -200,17 +201,12 @@ pub struct CacheShard<Key, Val, We, B, L, Id: PlaceholderId<Val>> {
     /// Head of hot list, containing Hot entries.
     /// Only contains entries of kind `Resident`.
     hot_head: Option<Token>,
-    /// Head of ghost list, containing non-resident/Hash entries.
-    /// Only contains entries of kind `Ghost`.
-    ghost_head: Option<Token>,
     weight_target_hot: u64,
     weight_capacity: u64,
     weight_hot: u64,
     weight_cold: u64,
     num_hot: usize,
     num_cold: usize,
-    num_non_resident: usize,
-    capacity_non_resident: usize,
     ghost_allocation: f64,
     ghosts_until_sample: u8,
     hits: StatCounter,
@@ -230,18 +226,16 @@ where
             hash_builder: self.hash_builder.clone(),
             map: self.map.clone(),
             entries: self.entries.clone(),
+            ghosts: self.ghosts.clone(),
             placeholder_context: self.placeholder_context.clone(),
             cold_head: self.cold_head,
             hot_head: self.hot_head,
-            ghost_head: self.ghost_head,
             weight_target_hot: self.weight_target_hot,
             weight_capacity: self.weight_capacity,
             weight_hot: self.weight_hot,
             weight_cold: self.weight_cold,
             num_hot: self.num_hot,
             num_cold: self.num_cold,
-            num_non_resident: self.num_non_resident,
-            capacity_non_resident: self.capacity_non_resident,
             ghost_allocation: self.ghost_allocation,
             ghosts_until_sample: self.ghosts_until_sample,
             hits: self.hits.clone(),
@@ -333,6 +327,7 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
         MemoryUsed {
             entries: self.entries.memory_used(),
             map: self.map.allocation_size(),
+            ghosts: self.ghosts.memory_used(),
         }
     }
 
@@ -378,25 +373,23 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
     pub fn drain(&mut self) -> impl Iterator<Item = (Key, Val)> + '_ {
         self.cold_head = None;
         self.hot_head = None;
-        self.ghost_head = None;
         self.num_hot = 0;
         self.num_cold = 0;
-        self.num_non_resident = 0;
-        self.capacity_non_resident = 0;
+        self.ghosts.clear();
         self.ghosts_until_sample = 1;
         self.weight_hot = 0;
         self.weight_cold = 0;
         self.map.clear();
         self.entries.drain().filter_map(|i| match i {
             Entry::Resident { key, value, .. } => Some((key, value)),
-            Entry::Placeholder { .. } | Entry::Ghost(_) => None,
+            Entry::Placeholder { .. } => None,
         })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&'_ Key, &'_ Val)> + '_ {
         self.entries.iter().filter_map(|i| match i {
             Entry::Resident { key, value, .. } => Some((key, value)),
-            Entry::Placeholder { .. } | Entry::Ghost(_) => None,
+            Entry::Placeholder { .. } => None,
         })
     }
 
@@ -408,7 +401,7 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
             .iter_from(continuation)
             .filter_map(|(token, i)| match i {
                 Entry::Resident { key, value, .. } => Some((token, key, value)),
-                Entry::Placeholder { .. } | Entry::Ghost(_) => None,
+                Entry::Placeholder { .. } => None,
             })
     }
 }
@@ -438,20 +431,18 @@ impl<
             hash_builder,
             map: HashTable::with_capacity(0),
             entries: LinkedSlab::with_capacity(0),
+            ghosts: GhostFilter::new(),
             placeholder_context: Default::default(),
             weight_capacity,
             hits: Default::default(),
             misses: Default::default(),
             cold_head: None,
             hot_head: None,
-            ghost_head: None,
-            capacity_non_resident: 0,
             ghost_allocation,
             ghosts_until_sample: 1,
             weight_target_hot,
             num_hot: 0,
             num_cold: 0,
-            num_non_resident: 0,
             weight_hot: 0,
             weight_cold: 0,
             weighter,
@@ -470,6 +461,7 @@ impl<
     #[cfg(any(fuzzing, test))]
     pub fn validate(&self, accept_overweight: bool) {
         self.entries.validate();
+        self.ghosts.validate();
         assert!(
             self.weight_target_hot >= self.weight_capacity.min(1)
                 && self.weight_target_hot <= self.weight_capacity,
@@ -482,7 +474,7 @@ impl<
             "ghosts_until_sample must be >= 1"
         );
         if self.weight_capacity == 0 || self.ghost_allocation == 0.0 {
-            assert_eq!(self.capacity_non_resident, 0);
+            assert!(!self.ghosts.is_active());
         }
 
         let walk_ring = |head: Option<Token>, name: &str| {
@@ -509,7 +501,6 @@ impl<
 
         let hot_ring = walk_ring(self.hot_head, "hot");
         let cold_ring = walk_ring(self.cold_head, "cold");
-        let ghost_ring = walk_ring(self.ghost_head, "ghost");
 
         #[derive(Default)]
         struct RingStats {
@@ -519,18 +510,17 @@ impl<
             pinned: u64,
         }
         let (mut hot, mut cold) = (RingStats::default(), RingStats::default());
-        let (mut num_non_resident, mut total_live) = (0, 0);
+        let mut total_live = 0;
         let mut seen_keys = std::collections::HashSet::new();
         for (token, e) in self.entries.iter_from(None) {
             let next = self.entries.get(token).unwrap().1;
             total_live += 1;
-            if let Entry::Resident { key, .. } | Entry::Placeholder { key, .. } = e {
-                assert!(seen_keys.insert(key), "duplicate resident/placeholder key");
-                assert!(
-                    self.map.find(self.hash(key), |&t| t == token).is_some(),
-                    "keyed token {token} missing from map"
-                );
-            }
+            let (Entry::Resident { key, .. } | Entry::Placeholder { key, .. }) = e;
+            assert!(seen_keys.insert(key), "duplicate resident/placeholder key");
+            assert!(
+                self.map.find(self.hash(key), |&t| t == token).is_some(),
+                "keyed token {token} missing from map"
+            );
             match e {
                 Entry::Resident {
                     hash,
@@ -563,17 +553,6 @@ impl<
                         stats.weight += weight;
                     }
                 }
-                Entry::Ghost(ghost_hash) => {
-                    num_non_resident += 1;
-                    assert!(
-                        ghost_ring.contains(&token),
-                        "ghost entry {token} missing from ghost ring"
-                    );
-                    assert!(
-                        self.map.find(*ghost_hash, |&t| t == token).is_some(),
-                        "ghost token {token} missing from map"
-                    );
-                }
                 Entry::Placeholder { .. } => {
                     assert_eq!(next, token, "placeholder not unlinked");
                 }
@@ -581,35 +560,19 @@ impl<
         }
         assert_eq!(hot_ring.len(), hot.nonzero, "hot ring size mismatch");
         assert_eq!(cold_ring.len(), cold.nonzero, "cold ring size mismatch");
-        assert_eq!(
-            ghost_ring.len(),
-            num_non_resident,
-            "ghost ring size mismatch"
-        );
         assert_eq!(self.map.len(), total_live, "map/slab entry count mismatch");
         assert_eq!(hot.num, self.num_hot);
         assert_eq!(cold.num, self.num_cold);
-        assert_eq!(num_non_resident, self.num_non_resident);
         assert_eq!(hot.weight + hot.pinned, self.weight_hot);
         assert_eq!(cold.weight + cold.pinned, self.weight_cold);
         if !accept_overweight {
             assert!(hot.weight + cold.weight <= self.weight_capacity);
         }
-        assert!(num_non_resident <= self.capacity_non_resident);
     }
 
-    /// Reserver additional space for `additional` entries.
+    /// Reserves additional space for `additional` entries.
     /// Note that this is counted in entries, and is not weighted.
     pub fn reserve(&mut self, additional: usize) {
-        let additional = if self.weight_capacity == 0 {
-            additional
-        } else {
-            let projected_len = self.len().saturating_add(additional);
-            let projected_ghost_limit = (projected_len as f64 * self.ghost_allocation) as usize;
-            let ghost_limit = self.capacity_non_resident.max(projected_ghost_limit);
-            let ghost_headroom = ghost_limit.saturating_sub(self.num_non_resident);
-            additional.saturating_add(additional.min(ghost_headroom))
-        };
         self.entries.reserve(additional);
         self.map.reserve(additional, |&idx| {
             Self::entry_hash(&self.hash_builder, &self.entries, idx)
@@ -624,7 +587,7 @@ impl<
     ) -> u64 {
         let (entry, _) = entries.get(idx).unwrap();
         match entry {
-            Entry::Resident { hash, .. } | Entry::Ghost(hash) => *hash,
+            Entry::Resident { hash, .. } => *hash,
             Entry::Placeholder { key, .. } => Self::hash_static(hash_builder, key),
         }
     }
@@ -678,11 +641,9 @@ impl<
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let mut ghost = None;
         self.map
-            .find(hash, Self::match_key(&self.entries, hash, key, &mut ghost))
+            .find(hash, Self::match_key(&self.entries, hash, key))
             .copied()
-            .or(ghost)
     }
 
     #[inline]
@@ -690,7 +651,6 @@ impl<
         entries: &'a LinkedSlab<Entry<Key, Val, Id, Id::Shared>>,
         hash: u64,
         key: &'a Q,
-        ghost: &'a mut Option<Token>,
     ) -> impl FnMut(&Token) -> bool + 'a {
         move |&idx| {
             let stored = match entries.get(idx).unwrap().0 {
@@ -700,10 +660,6 @@ impl<
                     ..
                 } if *stored_hash == hash => stored,
                 Entry::Placeholder { key: stored, .. } => stored,
-                Entry::Ghost(ghost_hash) if *ghost_hash == hash => {
-                    *ghost = Some(idx);
-                    return false;
-                }
                 _ => return false,
             };
             key.equivalent(stored)
@@ -879,12 +835,13 @@ impl<
     where
         Q: Hash + Equivalent<Key> + ?Sized,
     {
-        let mut ghost = None;
         let Ok(entry) = self
             .map
-            .find_entry(hash, Self::match_key(&self.entries, hash, key, &mut ghost))
+            .find_entry(hash, Self::match_key(&self.entries, hash, key))
         else {
-            return self.remove_internal(hash, ghost?);
+            // Also drop any matching ghost fingerprint on explicit user removal.
+            self.ghosts.take(hash);
+            return None;
         };
         let idx = *entry.get();
         if let Some((Entry::Placeholder { shared, .. }, _)) = self.entries.get(idx) {
@@ -924,7 +881,7 @@ impl<
                 .iter_from(continuation)
                 .find_map(|(token, i)| match i {
                     Entry::Resident { hash, .. } => Some((token, *hash)),
-                    Entry::Placeholder { .. } | Entry::Ghost(_) => None,
+                    Entry::Placeholder { .. } => None,
                 })?;
         self.remove_internal(hash, token)
             .map(|(k, v)| (token, k, v))
@@ -936,36 +893,30 @@ impl<
     }
 
     fn remove_slot(&mut self, idx: Token) -> Option<(Key, Val)> {
-        let mut result = None;
-        let (entry, next) = self.entries.remove(idx).unwrap();
-        let list_head = match entry {
+        let (
             Entry::Resident {
                 key, value, state, ..
-            } => {
-                let weight = self.weighter.weight(&key, &value);
-                result = Some((key, value));
-                if state == ResidentState::Hot {
-                    self.num_hot -= 1;
-                    self.weight_hot -= weight;
-                    &mut self.hot_head
-                } else {
-                    debug_assert!(state == ResidentState::Cold);
-                    self.num_cold -= 1;
-                    self.weight_cold -= weight;
-                    &mut self.cold_head
-                }
-            }
-            Entry::Ghost(_) => {
-                // Since this an user invoked remove we opt to remove even Ghost entries that could match it.
-                self.num_non_resident -= 1;
-                &mut self.ghost_head
-            }
-            Entry::Placeholder { .. } => return None,
+            },
+            next,
+        ) = self.entries.remove(idx).unwrap()
+        else {
+            return None;
+        };
+        let weight = self.weighter.weight(&key, &value);
+        let list_head = if state == ResidentState::Hot {
+            self.num_hot -= 1;
+            self.weight_hot -= weight;
+            &mut self.hot_head
+        } else {
+            debug_assert!(state == ResidentState::Cold);
+            self.num_cold -= 1;
+            self.weight_cold -= weight;
+            &mut self.cold_head
         };
         if *list_head == Some(idx) {
             *list_head = next;
         }
-        result
+        Some((key, value))
     }
 
     /// Advance cold ring, promoting to hot and demoting as needed.
@@ -1018,20 +969,19 @@ impl<
                 return true;
             }
             let hash = *hash;
-            let Entry::Resident { key, value, .. } = mem::replace(entry, Entry::Ghost(hash)) else {
-                // Safety: we had a mut reference to the Resident inside entry until the previous line
+            let Some((Entry::Resident { key, value, .. }, next)) = self.entries.remove(idx) else {
+                // Safety: we had a mut reference to the Resident under `idx` until the previous line
                 unsafe { unreachable_unchecked() };
             };
-            self.cold_head = self.entries.unlink(idx);
-            self.ghost_head = Some(self.entries.link(idx, self.ghost_head));
+            self.cold_head = next;
             self.num_cold -= 1;
-            self.num_non_resident += 1;
-            self.ghosts_until_sample -= 1;
-            if self.ghosts_until_sample == 0 {
-                self.update_ghost_capacity();
-            }
-            if self.num_non_resident > self.capacity_non_resident {
-                self.advance_ghost();
+            self.map_remove(hash, idx);
+            if self.ghost_allocation > 0.0 {
+                self.ghosts_until_sample -= 1;
+                if self.ghosts_until_sample == 0 {
+                    self.update_ghost_capacity();
+                }
+                self.ghosts.insert(hash);
             }
             self.lifecycle.on_evict_cold(lcs, key, value);
             return true;
@@ -1098,19 +1048,6 @@ impl<
         }
     }
 
-    #[inline(always)]
-    fn advance_ghost(&mut self) {
-        debug_assert_ne!(self.num_non_resident, 0);
-        let idx = self.ghost_head.unwrap();
-        let (entry, next) = self.entries.remove(idx).unwrap();
-        let Entry::Ghost(hash) = entry else {
-            unsafe { unreachable_unchecked() };
-        };
-        self.num_non_resident -= 1;
-        self.map_remove(hash, idx);
-        self.ghost_head = next;
-    }
-
     fn insert_existing(
         &mut self,
         lcs: &mut L::RequestState,
@@ -1138,12 +1075,8 @@ impl<
                     )
                     .min(MAX_F);
             }
-            _ if matches!(strategy, InsertStrategy::Replace { .. }) => {
+            Entry::Placeholder { .. } if matches!(strategy, InsertStrategy::Replace { .. }) => {
                 return Err((key, value));
-            }
-            Entry::Ghost(_) => {
-                referenced = 0;
-                enter_state = ResidentState::Hot;
             }
             Entry::Placeholder { hot, shared, .. } => {
                 if let Some(shared) = shared.as_ref() {
@@ -1201,18 +1134,6 @@ impl<
                     }
                 }
             }
-            Entry::Ghost(_) => {
-                self.weight_hot += weight;
-                self.num_hot += 1;
-                self.num_non_resident -= 1;
-                let next_ghost = self.entries.unlink(idx);
-                if self.ghost_head == Some(idx) {
-                    self.ghost_head = next_ghost;
-                }
-                if weight != 0 {
-                    self.hot_head = Some(self.entries.link(idx, self.hot_head));
-                }
-            }
             Entry::Placeholder { .. } => {
                 let list_head = if enter_state == ResidentState::Hot {
                     self.num_hot += 1;
@@ -1257,29 +1178,30 @@ impl<
         referenced: bool,
         mut value: Val,
     ) -> Result<(), Val> {
-        // Final owners stop accepting joins while this shard lock is held.
-        let entry = match self.entries.get_mut(placeholder.idx) {
-            Some((entry, _)) if Self::placeholder_id(entry) == Some(placeholder.id) => entry,
+        // Final owners detach `shared` before calling `replace_placeholder`.
+        let (key, mut hot) = match self.entries.get(placeholder.idx) {
+            Some((
+                Entry::Placeholder {
+                    key,
+                    hot,
+                    id,
+                    shared,
+                },
+                _,
+            )) if *id == placeholder.id => {
+                debug_assert!(shared.is_none());
+                (key, *hot)
+            }
             _ => return Err(value),
         };
-        let Entry::Placeholder {
-            key,
-            mut hot,
-            shared,
-            ..
-        } = mem::replace(entry, Entry::Ghost(0))
-        else {
-            unreachable!()
-        };
-        drop(shared);
-        let mut weight = self.weighter.weight(&key, &value);
+        let mut weight = self.weighter.weight(key, &value);
         // don't admit if it won't fit within the budget
-        if weight > self.weight_target_hot && !self.lifecycle.is_pinned(&key, &value) {
-            self.lifecycle.before_evict(lcs, &key, &mut value);
-            weight = self.weighter.weight(&key, &value);
+        if weight > self.weight_target_hot && !self.lifecycle.is_pinned(key, &value) {
+            self.lifecycle.before_evict(lcs, key, &mut value);
+            weight = self.weighter.weight(key, &value);
             // check again, it could have changed weight
             if weight > self.weight_target_hot {
-                return self.handle_overweight_replace_placeholder(lcs, placeholder, key, value);
+                return self.handle_overweight_replace_placeholder(lcs, placeholder, value);
             }
         }
 
@@ -1287,14 +1209,23 @@ impl<
         if self.weight_hot + weight <= self.weight_target_hot {
             hot = ResidentState::Hot;
         }
-        *entry = Entry::Resident {
-            hash: placeholder.hash,
-            key,
-            value,
-            state: hot,
-            referenced: u16::from(referenced).into(),
-            access_count: Default::default(),
-        };
+        // Return `shared` out of `replace_item` so dropping it happens outside `AbortOnUnwind`.
+        drop(self.entries.replace_item(placeholder.idx, |old| {
+            let Entry::Placeholder { key, shared, .. } = old else {
+                unsafe { unreachable_unchecked() };
+            };
+            (
+                Entry::Resident {
+                    hash: placeholder.hash,
+                    key,
+                    value,
+                    state: hot,
+                    referenced: u16::from(referenced).into(),
+                    access_count: Default::default(),
+                },
+                shared,
+            )
+        }));
 
         let list_head = if hot == ResidentState::Hot {
             self.num_hot += 1;
@@ -1319,10 +1250,11 @@ impl<
         &mut self,
         lcs: &mut L::RequestState,
         placeholder: &PlaceholderLocation<Id>,
-        key: Key,
         value: Val,
     ) -> Result<(), Val> {
-        self.entries.remove(placeholder.idx);
+        let Some((Entry::Placeholder { key, .. }, _)) = self.entries.remove(placeholder.idx) else {
+            unsafe { unreachable_unchecked() };
+        };
         self.map_remove(placeholder.hash, placeholder.idx);
         self.lifecycle.on_evict_cold(lcs, key, value);
         Ok(())
@@ -1354,8 +1286,10 @@ impl<
             return Err((key, value));
         }
 
-        // cache is filling up, admit as hot if possible
-        let enter_hot = self.weight_hot + weight <= self.weight_target_hot;
+        // Check ghost history before pre-eviction so the eviction triggered by
+        // this insert cannot displace `hash` from its ghost bucket first.
+        let enter_hot =
+            self.ghosts.take(hash) || self.weight_hot + weight <= self.weight_target_hot;
         // pre-evict instead of post-evict, this gives sightly more priority to the new item
         while self.weight() + weight > self.weight_capacity && self.advance_cold(lcs) {}
 
@@ -1551,18 +1485,20 @@ impl<
                                 *list_head = next;
                             }
                         }
-                        let (entry, _) = unsafe { self.entries.get_mut_unchecked(idx) };
-                        let Entry::Resident { key, value, .. } =
-                            mem::replace(entry, Entry::Ghost(0))
-                        else {
-                            unsafe { unreachable_unchecked() }
-                        };
-                        *entry = Entry::Placeholder {
-                            key,
-                            hot: state,
-                            id: shared.id,
-                            shared: None,
-                        };
+                        let value = self.entries.replace_item(idx, |old| {
+                            let Entry::Resident { key, value, .. } = old else {
+                                unsafe { unreachable_unchecked() };
+                            };
+                            (
+                                Entry::Placeholder {
+                                    key,
+                                    hot: state,
+                                    id: shared.id,
+                                    shared: None,
+                                },
+                                value,
+                            )
+                        });
                         EntryOrPlaceholder::Replaced(shared, value)
                     }
                 };
@@ -1576,7 +1512,7 @@ impl<
         }
     }
 
-    /// Creates or joins a placeholder for a non-Resident entry (Placeholder, Ghost, or missing).
+    /// Creates or joins a placeholder for a non-Resident entry (Placeholder or missing).
     /// Returns `(shared, true)` for new placeholders, `(shared, false)` for existing ones.
     /// The entry at `idx` must NOT be Resident.
     unsafe fn non_resident_to_placeholder<Q>(
@@ -1589,36 +1525,19 @@ impl<
         Q: Hash + Equivalent<Key> + ToOwned<Owned = Key> + ?Sized,
     {
         if let Some(idx) = idx {
-            let (entry, _) = unsafe { self.entries.get_mut_unchecked(idx) };
-            match entry {
-                Entry::Placeholder { id, .. } => {
-                    let id = *id;
-                    self.hits.inc_mut();
-                    (PlaceholderLocation { hash, idx, id }, false)
-                }
-                Entry::Ghost(_) => {
-                    let shared = PlaceholderLocation {
-                        hash,
-                        idx,
-                        id: Id::new(&mut self.placeholder_context),
-                    };
-                    *entry = Entry::Placeholder {
-                        key: key.to_owned(),
-                        hot: ResidentState::Hot,
-                        id: shared.id,
-                        shared: None,
-                    };
-                    self.num_non_resident -= 1;
-                    let next = self.entries.unlink(idx);
-                    if self.ghost_head == Some(idx) {
-                        self.ghost_head = next;
-                    }
-                    self.misses.inc_mut();
-                    (shared, true)
-                }
-                Entry::Resident { .. } => unsafe { unreachable_unchecked() },
-            }
+            let (Entry::Placeholder { id, .. }, _) = (unsafe { self.entries.get_unchecked(idx) })
+            else {
+                unsafe { unreachable_unchecked() };
+            };
+            let id = *id;
+            self.hits.inc_mut();
+            (PlaceholderLocation { hash, idx, id }, false)
         } else {
+            let hot = if self.ghosts.take(hash) {
+                ResidentState::Hot
+            } else {
+                ResidentState::Cold
+            };
             let idx = self.entries.next_free();
             let shared = PlaceholderLocation {
                 hash,
@@ -1627,7 +1546,7 @@ impl<
             };
             let idx_ = self.entries.insert(Entry::Placeholder {
                 key: key.to_owned(),
-                hot: ResidentState::Cold,
+                hot,
                 id: shared.id,
                 shared: None,
             });
@@ -1650,8 +1569,10 @@ impl<
 
         while self.weight() > self.weight_capacity && self.advance_cold(lcs) {}
         if self.ghost_allocation > 0.0 {
-            self.update_ghost_capacity();
-            if self.num_non_resident == 0 {
+            if self.ghosts.is_active() {
+                self.update_ghost_capacity();
+            }
+            if !self.ghosts.is_active() {
                 self.ghosts_until_sample = 1;
             }
         }
@@ -1659,18 +1580,14 @@ impl<
 
     #[cold]
     fn update_ghost_capacity(&mut self) {
+        debug_assert!(self.ghost_allocation > 0.0);
         self.ghosts_until_sample = GHOST_SAMPLE_INTERVAL;
-        if self.ghost_allocation == 0.0 {
-            return;
-        }
-        self.capacity_non_resident = if self.weight_capacity == 0 {
+        let target = if self.weight_capacity == 0 {
             0
         } else {
             (self.len() as f64 * self.ghost_allocation) as usize
         };
-        while self.num_non_resident > self.capacity_non_resident {
-            self.advance_ghost();
-        }
+        self.ghosts.resize(target);
     }
 }
 
@@ -1762,6 +1679,67 @@ mod tests {
         assert_eq!(cache.remove(&2), Some((2, 2)));
         assert_eq!(cache.remove(&99), None);
         assert_eq!(cache.peek(&0), Some(&0));
+        // Ghost for `1` was cleared by `remove(&99)`, so reinserting `1` admits it to Cold (not Hot).
+        cache.insert(1, 1);
+        cache.insert(3, 3);
+        assert_eq!(cache.peek(&0), Some(&0));
+        assert_eq!(cache.peek(&1), None);
+        assert_eq!(cache.peek(&3), Some(&3));
+    }
+
+    fn unit_shard(
+        hot_allocation: f64,
+        ghost_allocation: f64,
+        weight_capacity: u64,
+    ) -> CacheShard<
+        u64,
+        u64,
+        crate::UnitWeighter,
+        crate::DefaultHashBuilder,
+        crate::unsync::DefaultLifecycle<u64, u64>,
+        (),
+    > {
+        CacheShard::new(
+            hot_allocation,
+            ghost_allocation,
+            weight_capacity,
+            crate::UnitWeighter,
+            crate::DefaultHashBuilder::default(),
+            crate::unsync::DefaultLifecycle::default(),
+        )
+    }
+
+    fn insert_range(
+        shard: &mut CacheShard<
+            u64,
+            u64,
+            crate::UnitWeighter,
+            crate::DefaultHashBuilder,
+            crate::unsync::DefaultLifecycle<u64, u64>,
+            (),
+        >,
+        keys: std::ops::Range<u64>,
+    ) {
+        for key in keys {
+            let h = shard.hash(&key);
+            shard
+                .insert(&mut (), h, key, key, InsertStrategy::Insert, &mut ())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn placeholder_promotes_ghost_to_hot() {
+        let mut shard = unit_shard(0.5, 1.0, 2);
+        insert_range(&mut shard, 0..3);
+        // Key 1 was evicted from Cold into GhostFilter; loading via placeholder promotes it to Hot.
+        let h1 = shard.hash(&1);
+        let (loc, is_new) = shard.get_or_placeholder(h1, &1).unwrap_err();
+        assert!(is_new);
+        shard.replace_placeholder(&mut (), &loc, false, 1).unwrap();
+        insert_range(&mut shard, 3..4);
+        assert_eq!(shard.peek(h1, &1), Some(&1));
+        assert_eq!(shard.peek(shard.hash(&3), &3), Some(&3));
     }
 
     #[test]
@@ -1791,32 +1769,34 @@ mod tests {
         for key in 0..=10 {
             insert(&mut shard, key, u64::from(key >= 2));
         }
-        assert_eq!(shard.capacity_non_resident, 4);
-        assert_eq!(shard.num_non_resident, 1);
+        assert_eq!(shard.ghosts.slot_capacity(), 15);
+        assert_eq!(shard.ghosts.entry_count(), 1);
+        assert_eq!(shard.ghosts_until_sample, GHOST_SAMPLE_INTERVAL);
 
         insert(&mut shard, 11, 4);
-        assert_eq!(shard.num_non_resident, 4);
+        assert_eq!(shard.ghosts.entry_count(), 5);
 
-        // Stop after 254 ghost additions since the first sample.
+        // Stop after 254 ghost additions since the first sample; next addition resamples.
         for key in 12..262 {
             insert(&mut shard, key, 4);
         }
-        assert_eq!(shard.capacity_non_resident, 4);
+        assert_eq!(shard.ghosts_until_sample, 1);
         insert(&mut shard, 262, 4);
-        assert_eq!(shard.capacity_non_resident, 3);
-        assert_eq!(shard.num_non_resident, 3);
+        assert_eq!(shard.ghosts_until_sample, GHOST_SAMPLE_INTERVAL);
 
         shard.set_capacity(0, &mut ());
         assert_eq!(shard.len(), 2);
-        assert_eq!(shard.capacity_non_resident, 0);
-        assert_eq!(shard.num_non_resident, 0);
+        assert!(!shard.ghosts.is_active());
+        assert_eq!(shard.ghosts_until_sample, 1);
 
         shard.set_capacity(8, &mut ());
+        assert!(!shard.ghosts.is_active());
+        assert_eq!(shard.ghosts_until_sample, 1);
         for key in 20..=28 {
             insert(&mut shard, key, 1);
         }
-        assert_eq!(shard.capacity_non_resident, 4);
-        assert_eq!(shard.num_non_resident, 1);
+        assert_eq!(shard.ghosts.slot_capacity(), 15);
+        assert_eq!(shard.ghosts.entry_count(), 1);
 
         for key in [0, 1] {
             let hash = shard.hash(&key);
@@ -1824,77 +1804,46 @@ mod tests {
         }
         shard.set_capacity(1, &mut ());
         assert_eq!(shard.len(), 1);
-        assert_eq!(shard.num_non_resident, 0);
+        assert!(!shard.ghosts.is_active());
+        assert_eq!(shard.ghosts_until_sample, 1);
 
         // Weightless entries allow the resident count to grow at the same capacity.
         for (key, weight) in [(0, 0), (1, 0), (29, 1), (30, 1)] {
             insert(&mut shard, key, weight);
         }
-        assert_eq!(shard.num_non_resident, 1);
+        assert_eq!(shard.ghosts.entry_count(), 1);
 
         drop(shard.drain());
+        assert!(!shard.ghosts.is_active());
         assert_eq!(shard.ghosts_until_sample, 1);
         shard.set_capacity(1, &mut ());
+        assert!(!shard.ghosts.is_active());
+        assert_eq!(shard.ghosts_until_sample, 1);
         for key in 0..3 {
             insert(&mut shard, key, 1);
         }
         assert_eq!(shard.ghosts_until_sample, GHOST_SAMPLE_INTERVAL);
-    }
 
-    #[test]
-    fn reserve_projects_ghost_headroom() {
-        for (residents, weight_capacity, allocation, ghosts) in [
-            (0, 200, 0.5, 64),
-            (40, 200, 0.5, 84),
-            (40, 200, 0.0, 0),
-            (0, 0, 0.5, 0),
-        ] {
-            let mut shard = CacheShard::<_, _, _, _, _, ()>::new(
-                DEFAULT_HOT_ALLOCATION,
-                allocation,
-                weight_capacity,
-                crate::UnitWeighter,
-                crate::DefaultHashBuilder::default(),
-                crate::unsync::DefaultLifecycle::default(),
-            );
-            for key in 0..residents {
-                let hash = shard.hash(&key);
-                shard
-                    .insert(&mut (), hash, key, key, InsertStrategy::Insert, &mut ())
-                    .unwrap();
-            }
+        // Growing capacity before any eviction must keep GhostFilter lazy and sample on first eviction.
+        let mut warmup = unit_shard(DEFAULT_HOT_ALLOCATION, 0.5, 10);
+        insert_range(&mut warmup, 0..10);
+        warmup.set_capacity(100, &mut ());
+        assert!(!warmup.ghosts.is_active());
+        assert_eq!(warmup.ghosts_until_sample, 1);
+        insert_range(&mut warmup, 10..101);
+        assert_eq!(warmup.ghosts.slot_capacity(), 60);
 
-            shard.reserve(128);
-            assert!(shard.entries.capacity() >= residents + 128 + ghosts);
-            assert!(shard.map.capacity() >= residents + 128 + ghosts);
-            if ghosts == 0 {
-                assert!(shard.entries.capacity() < residents + 128 + 64);
-            }
-            assert_eq!(shard.capacity_non_resident, 0);
-        }
-    }
-
-    #[cfg(not(feature = "stats"))]
-    #[test]
-    fn reserve_caps_ghost_headroom() {
-        let mut shard = CacheShard::<
-            u64,
-            u64,
-            crate::UnitWeighter,
-            crate::DefaultHashBuilder,
-            crate::sync::DefaultLifecycle<u64, u64>,
-            std::num::NonZeroU64,
-        >::new(
-            DEFAULT_HOT_ALLOCATION,
-            0.5,
-            u64::MAX,
-            crate::UnitWeighter,
-            crate::DefaultHashBuilder::default(),
-            crate::sync::DefaultLifecycle::default(),
-        );
-        shard.capacity_non_resident = 500_000;
-        shard.reserve(100);
-        assert!((200..1_000).contains(&shard.entries.capacity()));
+        // Pausing with set_capacity(0) (both before first eviction and with >255 cold items)
+        // must rearm ghosts_until_sample = 1 so ghosts activate on the first eviction after restore.
+        let mut paused = unit_shard(0.0, 0.5, 300);
+        insert_range(&mut paused, 0..300);
+        paused.set_capacity(0, &mut ());
+        assert!(!paused.ghosts.is_active());
+        assert_eq!(paused.ghosts_until_sample, 1);
+        paused.set_capacity(300, &mut ());
+        insert_range(&mut paused, 0..301);
+        assert!(paused.ghosts.is_active());
+        assert_eq!(paused.ghosts.entry_count(), 1);
     }
 
     #[test]
@@ -1947,7 +1896,7 @@ mod tests {
             }
         }
         assert_eq!(shard.len(), 8);
-        assert!(shard.num_non_resident > 0);
+        assert!(shard.ghosts.entry_count() > 0);
 
         // Placeholder -> resident promotion copies placeholder.hash without rehashing.
         let placeholder_hash = hash_for(100);

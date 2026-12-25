@@ -122,7 +122,7 @@ impl<Key: Eq + Hash, Val, We: Weighter<Key, Val>, B: BuildHasher, L: Lifecycle<K
         self.shard.hits()
     }
 
-    /// Reserves space for `additional` items. The cache may reserve extra slots for ghost history.
+    /// Reserves space for `additional` items.
     pub fn reserve(&mut self, additional: usize) {
         self.shard.reserve(additional);
     }
@@ -638,13 +638,21 @@ mod tests {
     }
 
     #[test]
-    fn reserve_counts_existing_ghosts() {
-        let mut cache = Cache::new(12);
+    fn reserve_ignores_ghost_filter() {
+        let mut cache = Cache::new(16);
+        // Pre-eviction reserve must not allocate ghost buckets.
+        cache.reserve(16);
+        assert_eq!(cache.memory_used().ghosts, 0);
+        // 17 inserts cause 1 eviction (at most 1 tombstone in the 32-bucket table,
+        // leaving growth_left >= 11 on both 16-wide SSE2 and 8-wide NEON hashbrown).
         for key in 0..17 {
             cache.insert(key, key);
         }
+        assert!(cache.memory_used().ghosts > 0);
         let map_bytes = cache.memory_used().map;
-        cache.reserve(7);
+        // Reserving 10 fits in remaining map capacity without reallocating;
+        // inflating for ghost headroom would exceed growth_left and grow the map.
+        cache.reserve(10);
         assert_eq!(cache.memory_used().map, map_bytes);
     }
 
