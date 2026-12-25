@@ -46,20 +46,17 @@
 //!
 //! # Approximate memory usage
 //!
-//! The memory overhead per resident entry is `29` bytes (16 bytes inside the entry slab plus
-//! 8 bytes of slab links and ~5 bytes in the hash table). Ghost entries are stored separately
-//! in a compact fingerprint filter using ~`4.27` bytes per ghost slot (~`2.1` bytes per resident
-//! at the default `0.5` ghost allocation).
+//! The memory overhead per entry is `29` bytes, plus ~`4` bytes per ghost entry (`~2` bytes per
+//! resident at the default `0.5` ghost allocation).
 //!
 //! The memory usage of the cache data structures can be estimated as:
-//! `(size_of::<K>() + size_of::<V>() + 29) * length.next_power_of_two() + (length * G * 4.27)`
+//! `(size_of::<K>() + size_of::<V>() + 29) * length.next_power_of_two() + length * G * 4`
 //!
 //! Actual memory usage may vary depending on the cache options and the key and value types, which can have external
 //! allocations (e.g. `String`, `Vec`, etc.). The above formula only accounts for the cache's data structures.
 //!
 //! `G` is the configured ghost allocation specified in [`OptionsBuilder::ghost_allocation`],
-//! which is `0.5` by default. Ghost buckets are allocated lazily on the first eviction, and
-//! ghost capacity is resampled periodically as resident counts change.
+//! which is `0.5` by default.
 //!
 //! # Hasher
 //!
