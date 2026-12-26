@@ -331,6 +331,13 @@ impl<Key, Val, We, B, L, Id: PlaceholderId<Val>> CacheShard<Key, Val, We, B, L, 
         }
     }
 
+    pub fn memory_allocated(&self) -> MemoryUsed {
+        MemoryUsed {
+            entries: self.entries.memory_allocated(),
+            map: self.map.allocation_size(),
+        }
+    }
+
     pub fn weight(&self) -> u64 {
         self.weight_hot + self.weight_cold
     }
